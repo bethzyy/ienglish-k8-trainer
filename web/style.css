@@ -1,0 +1,140 @@
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+html, body { margin: 0; padding: 0; background: #f3f5f9; color: #1d2433; font-family: "Microsoft YaHei", "Noto Sans SC", "PingFang SC", sans-serif; font-size: 19px; }
+button { font-family: inherit; }
+.hide { display: none !important; }
+
+#topbar { position: fixed; top: 0; left: 0; right: 0; height: 56px; background: #2f6fed; color: #fff; display: flex; align-items: center; padding: 0 12px; z-index: 10; }
+#topbar #title { flex: 1; font-weight: bold; font-size: 21px; }
+#topbar #clock { font-variant-numeric: tabular-nums; opacity: .9; font-size: 17px; }
+#btnBack { background: rgba(255,255,255,.15); color: #fff; border: 0; border-radius: 8px; padding: 6px 12px; font-size: 17px; margin-right: 8px; }
+
+#view { padding: 68px 14px 16px; }
+#bottom { padding: 6px 14px 20px; }
+
+.card { background: #fff; border-radius: 14px; padding: 16px; margin-bottom: 14px; box-shadow: 0 1px 4px rgba(20,40,80,.08); }
+.card h2 { margin: 0 0 10px; font-size: 21px; }
+.hint { color: #6b7280; font-size: 16px; line-height: 1.5; }
+.muted { color: #6b7280; }
+.small { font-size: 15px; }
+
+/* WebView 56 不支持 flex gap / inset：一律用 margin 代替（下面的规则在电脑浏览器里效果相同） */
+.grid { display: flex; flex-wrap: wrap; margin: -6px; }
+.tile { flex: 1 1 40%; min-width: 150px; margin: 6px; background: #fff; border-radius: 16px; padding: 18px 14px; text-align: center; border: 3px solid #e5e9f2; box-sizing: border-box; }
+.tile:active { border-color: #2f6fed; }
+.tile .ico { font-size: 36px; }
+.tile .name { font-weight: bold; margin-top: 6px; font-size: 20px; }
+.tile .sub { color: #6b7280; font-size: 14px; margin-top: 4px; }
+.tile.wide { flex-basis: 100%; }
+
+.btn { display: inline-block; border: 0; border-radius: 12px; padding: 12px 20px; font-size: 19px; background: #2f6fed; color: #fff; min-height: 48px; }
+.btn:disabled { background: #c7d2e8; }
+.btn.secondary { background: #e8eefb; color: #2f6fed; }
+.btn.green { background: #22a06b; }
+.btn.red { background: #e5484d; }
+.btn.orange { background: #f08c00; }
+.btn.big { font-size: 22px; padding: 16px 24px; width: 100%; }
+.btn-block { display: block; width: 100%; margin-top: 10px; }
+.btn-row { display: flex; margin-top: 12px; }
+.btn-row .btn { flex: 1; margin-left: 10px; }
+.btn-row .btn:first-child { margin-left: 0; }
+
+.passage { font-family: Georgia, "Times New Roman", serif; font-size: 23px; line-height: 1.65; }
+.passage u.wrong { text-decoration: none; background: #ffe3e3; color: #c81e1e; border-radius: 4px; padding: 0 2px; }
+.passage u.miss { text-decoration: none; background: #fff1c2; color: #8a5a00; border-radius: 4px; padding: 0 2px; }
+.tag { display: inline-block; background: #eef2fa; border-radius: 999px; padding: 3px 10px; margin: 3px; font-size: 16px; }
+.tag.bad { background: #ffe3e3; color: #c81e1e; }
+.tag.good { background: #dcf5e8; color: #1b7f4b; }
+
+.score-box { display: flex; align-items: center; }
+.score-box > * + * { margin-left: 14px; }
+.score-big { font-size: 54px; font-weight: bold; color: #2f6fed; line-height: 1; }
+.score-big small { font-size: 20px; color: #6b7280; font-weight: normal; }
+.band { font-size: 20px; font-weight: bold; padding: 4px 12px; border-radius: 999px; background: #eef2fa; }
+.band.优秀 { background: #dcf5e8; color: #1b7f4b; } .band.良好 { background: #e3ecff; color: #2f6fed; }
+.band.合格 { background: #fff1c2; color: #8a5a00; } .band.待加强 { background: #ffe3e3; color: #c81e1e; } .band.未识别 { background: #eee; color: #555; }
+.metrics { color: #374151; font-size: 17px; margin: 8px 0; line-height: 1.6; }
+
+.opt { display: block; width: 100%; text-align: left; background: #f7f8fb; border: 2px solid #e5e9f2; border-radius: 12px; padding: 12px 14px; margin: 8px 0; font-size: 20px; }
+.opt.sel { border-color: #2f6fed; background: #e8eefb; }
+.opt.right { border-color: #22a06b; background: #dcf5e8; }
+.opt.wrong { border-color: #e5484d; background: #ffe3e3; }
+
+.player { display: flex; align-items: center; flex-wrap: wrap; }
+.player .btn { padding: 10px 16px; margin-right: 10px; }
+.playstate { font-size: 17px; color: #374151; }
+
+.timer { font-size: 30px; font-weight: bold; font-variant-numeric: tabular-nums; color: #2f6fed; }
+.timer.warn { color: #e5484d; }
+.progress { height: 8px; background: #e5e9f2; border-radius: 4px; overflow: hidden; margin: 8px 0; }
+.progress > div { height: 100%; background: #2f6fed; width: 0; transition: width .3s linear; }
+
+.mindmap { display: flex; flex-direction: column; }
+.mindmap > * + * { margin-top: 8px; }
+.mm-center { align-self: center; background: #2f6fed; color: #fff; border-radius: 12px; padding: 8px 16px; font-weight: bold; font-size: 19px; }
+.mm-branch { background: #f7f8fb; border-left: 5px solid #2f6fed; border-radius: 8px; padding: 8px 12px; font-size: 18px; line-height: 1.5; }
+.mm-blank { color: #2f6fed; letter-spacing: 2px; font-weight: bold; }
+.points li { margin: 4px 0; font-size: 18px; }
+.points li.ok { color: #1b7f4b; } .points li.no { color: #c81e1e; }
+
+table.tbl { width: 100%; border-collapse: collapse; font-size: 16px; }
+table.tbl th, table.tbl td { border-bottom: 1px solid #e5e9f2; padding: 6px 4px; text-align: left; vertical-align: top; }
+table.tbl th { color: #6b7280; font-weight: normal; }
+
+.bars { display: flex; align-items: flex-end; height: 84px; padding-bottom: 4px; border-bottom: 1px solid #d9e0ec; }
+.bars .bcol { flex: 1; max-width: 36px; margin: 0 3px; display: flex; align-items: flex-end; height: 100%; }
+.bars .bar { width: 100%; background: #2f6fed; border-radius: 4px 4px 0 0; min-height: 4px; }
+
+#recorder { position: fixed; left: 0; right: 0; bottom: 0; background: #fff; border-top: 2px solid #e5e9f2; padding: 10px 14px 14px; z-index: 9; }
+.rec-row { display: flex; align-items: center; }
+.rec-row > * + * { margin-left: 12px; }
+#vu { flex: 1; height: 14px; background: #e5e9f2; border-radius: 7px; overflow: hidden; }
+#vuFill { height: 100%; width: 0; background: #22a06b; }
+#recTime { font-variant-numeric: tabular-nums; font-size: 26px; font-weight: bold; min-width: 90px; text-align: right; }
+#recHint { color: #6b7280; font-size: 16px; margin: 6px 0; min-height: 22px; }
+#btnRec { width: 100%; }
+#btnRec.on { background: #e5484d; }
+
+.dialog-mask { position: fixed; top: 0; left: 0; right: 0; bottom: 0; background: rgba(0,0,0,.45); display: flex; align-items: center; justify-content: center; z-index: 20; }
+.dialog { background: #fff; border-radius: 16px; padding: 20px; width: 86%; max-width: 520px; }
+.dialog h3 { margin: 0 0 10px; font-size: 22px; }
+ dialog input[type=text] { width: 100%; font-size: 19px; padding: 10px; border: 2px solid #c7d2e8; border-radius: 8px; }
+
+.offline { background: #fff1c2; color: #8a5a00; padding: 12px; border-radius: 12px; text-align: center; font-size: 18px; }
+.center { text-align: center; }
+/* 不要加 .right 工具类：会和选项的 .opt.right（答对高亮）冲突，把选项文字顶到右边 */
+.mt { margin-top: 10px; } .mb { margin-bottom: 10px; }
+.ansi { font-family: Consolas, Menlo, monospace; font-size: 15px; white-space: pre-wrap; }
+
+/* 高考：听后记录表格 + 填空输入框 */
+.gktb { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 18px; }
+.gktb td, .gktb th { border: 1px solid #c7d2e8; padding: 8px 10px; text-align: left; vertical-align: top; }
+.gktb th.gktb-title { background: #2f6fed; color: #fff; font-size: 19px; text-align: center; }
+.gktb-h { background: #eef2fb; font-weight: bold; width: 42%; }
+.gktb-v { font-family: Consolas, Menlo, monospace; }
+.gk-ok { color: #22a06b; font-weight: bold; }
+.gk-no { color: #e5484d; text-decoration: line-through; }
+.gkin-row { display: flex; align-items: center; margin: 10px 0; }
+.gkin-n { width: 28px; font-size: 20px; font-weight: bold; }
+.gkin { flex: 1; font-size: 22px; padding: 10px 12px; border: 2px solid #c7d2e8; border-radius: 8px; font-family: Consolas, Menlo, monospace; }
+.gkin:focus { border-color: #2f6fed; outline: none; }
+/* 软键盘：App 端弹键盘时会把 WebView 真正缩到键盘上方（MainActivity.fitKeyboard），页面不用再留白 */
+body.typing { padding-bottom: 0; }
+
+/* 首页：学段切换（中考 / 高考）+ 专区 */
+.seg { display: flex; margin-bottom: 14px; }
+.seg-item { flex: 1; background: #fff; border: 3px solid #e5e9f2; border-radius: 16px; padding: 12px 10px; text-align: center; margin-left: 10px; }
+.seg-item:first-child { margin-left: 0; }
+.seg-item.on { border-color: #2f6fed; background: #e8eefb; }
+.seg-name { font-size: 24px; font-weight: bold; color: #1d2433; }
+.seg-who { font-size: 15px; font-weight: normal; color: #6b7280; margin-left: 8px; }
+.seg-sub { font-size: 14px; color: #6b7280; margin-top: 4px; }
+.zone { margin-bottom: 14px; }
+.zone-h { font-size: 20px; font-weight: bold; padding: 0 8px 6px; }
+.zone-h .small { font-weight: normal; margin-left: 8px; }
+
+/* 首页设置卡片：亮度滑块（学习机专用） */
+.brow { display: flex; align-items: center; margin: 6px 0; }
+.brow .blabel { font-size: 19px; margin-right: 12px; white-space: nowrap; }
+.brow input[type=range] { -webkit-appearance: none; appearance: none; -webkit-box-flex: 1; flex: 1; width: auto; height: 8px; border-radius: 4px; background: #c7d2e8; outline: none; margin: 0 12px; min-width: 0; }
+.brow input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 28px; height: 28px; border-radius: 50%; background: #2f6fed; }
+.brow b { min-width: 44px; text-align: right; font-size: 20px; }

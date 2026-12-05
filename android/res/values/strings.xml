@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">听说训练机</string>
+    <string name="return_service_name">从 iEnglish 回到训练机</string>
+    <string name="return_service_desc">在学习机的 iEnglish 登录页按返回键，会直接回到训练机。其它地方不受影响。</string>
+</resources>

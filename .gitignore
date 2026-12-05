@@ -1,0 +1,31 @@
+# 密钥（放到 secrets\ 目录，一人一份，绝不提交）
+secrets/*.txt
+secrets/*.json
+**/k8_config.json
+
+# 学生做题记录
+*.db
+*.db.*
+*.sqlite
+
+# 签名
+*.jks
+*.keystore
+
+# 工具链 / 构建产物（tools\fetch_toolchain.ps1 下载；build.ps1 生成）
+.work/
+android/assets/
+out/
+*.apk
+*.apk.idsig
+
+# Python
+__pycache__/
+*.pyc
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+*.wav

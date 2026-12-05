@@ -1,0 +1,1594 @@
+diff --git a/mtkclient/Library/Connection/seriallib.py b/mtkclient/Library/Connection/seriallib.py
+index 1ae208f..2254239 100644
+--- a/mtkclient/Library/Connection/seriallib.py
++++ b/mtkclient/Library/Connection/seriallib.py
+@@ -1,6 +1,7 @@
+ #!/usr/bin/python3
+ # -*- coding: utf-8 -*-
+ # (c) B.Kerler 2018-2025
++import os
+ import time
+ import sys
+ import logging
+@@ -38,7 +39,12 @@ class SerialClass(DeviceClass):
+             self.close()
+             self.connected = False
+ 
+-        ports = self.detectdevices()
++        # K8: an explicit port name (--serialport COMx) must not go through
++        # serial.tools.list_ports.comports(): on Windows it can block for 80+ s while the
++        # device cycles between preloader and BROM, so the handshake loop would miss the
++        # ~5 s BROM window. Open the named port directly; a missing port fails in ~ms.
++        _explicit = bool(self.portname) and self.portname != "DETECT"
++        ports = [self.portname] if _explicit else self.detectdevices()
+         if ports:
+             if self.portname != "DETECT":
+                 if self.portname not in ports:
+@@ -49,10 +55,17 @@ class SerialClass(DeviceClass):
+             else:
+                 port = ports[0]
+             self.debug("Got port: {}, initializing".format(port))
+-            self.device = serial.Serial(port=port, baudrate=115200, bytesize=serial.EIGHTBITS,
+-                                        parity=serial.PARITY_NONE, stopbits=serial.STOPBITS_ONE,
+-                                        timeout=500,
+-                                        xonxoff=False, dsrdtr=False, rtscts=False)
++            try:
++                self.device = serial.Serial(port=port, baudrate=115200, bytesize=serial.EIGHTBITS,
++                                            parity=serial.PARITY_NONE, stopbits=serial.STOPBITS_ONE,
++                                            timeout=float(os.environ.get("K8_SERIAL_TIMEOUT", "500")),
++                                            write_timeout=(float(os.environ["K8_WRITE_TIMEOUT"]) if os.environ.get("K8_WRITE_TIMEOUT") else None),
++                                            xonxoff=False, dsrdtr=False, rtscts=False)
++            except Exception as e:
++                # Port not present right now (device elsewhere in its boot cycle) or busy.
++                self.debug(f"open {port}: {e}")
++                self.device = None
++                return False
+             self.portname = port
+         else:
+             return False
+diff --git a/mtkclient/Library/Connection/usblib.py b/mtkclient/Library/Connection/usblib.py
+index 16c4f8e..a65d5a1 100644
+--- a/mtkclient/Library/Connection/usblib.py
++++ b/mtkclient/Library/Connection/usblib.py
+@@ -144,10 +144,11 @@ class UsbClass(DeviceClass):
+         if self.backend is not None:
+             try:
+                 self.backend.lib.libusb_set_option.argtypes = [c_void_p, c_int]
+-                # NOTE: disabled USE_USBDK option - UsbDk enumeration is broken on
+-                # this Windows build (26200); plain WinUSB/libusb0 enumeration works.
+-                # self.backend.lib.libusb_set_option(self.backend.ctx, 1)
+-                pass
++                # Use the UsbDk kernel filter from the start: it enumerates devices
++                # that have no driver bound (Code 28, e.g. the K8 preloader port),
++                # which plain libusb can't see at all. Harmless if UsbDk isn't
++                # installed (libusb just falls back to normal enumeration).
++                self.backend.lib.libusb_set_option(self.backend.ctx, 1)  # USE_USBDK
+             except Exception:
+                 self.backend = None
+ 
+@@ -308,24 +309,28 @@ class UsbClass(DeviceClass):
+     def flush(self):
+         return
+ 
+-    def _get_fallback_backend(self):
+-        # On Windows, "Access denied" (errno 13) means the port is bound to a
+-        # kernel driver. libusb0 (if installed) or the bundled libusb1 with the
+-        # UsbDk option (UsbDk detours the device from the kernel driver) can
+-        # still access it.
+-        backend = usb.backend.libusb0.get_backend()
+-        if backend is not None:
+-            return backend
++    def _get_usbdk_backend(self):
++        """libusb1 + USE_USBDK option: sees devices that have no driver bound (Code 28)."""
+         if self._libusb_dll is None:
+             return None
+         try:
+             backend = usb.backend.libusb1.get_backend(find_library=lambda x: self._libusb_dll)
+             if backend is not None:
+                 backend.lib.libusb_set_option.argtypes = [c_void_p, c_int]
+-                backend.lib.libusb_set_option(backend.ctx, 1)  # USE_USDK
++                backend.lib.libusb_set_option(backend.ctx, 1)  # USE_USBDK
++            return backend
+         except Exception:
+             return None
+-        return backend
++
++    def _get_fallback_backend(self):
++        # On Windows, "Access denied" (errno 13) means the port is bound to a
++        # kernel driver. libusb0 (if installed) or the bundled libusb1 with the
++        # UsbDk option (UsbDk detours the device from the kernel driver) can
++        # still access it.
++        backend = usb.backend.libusb0.get_backend()
++        if backend is not None:
++            return backend
++        return self._get_usbdk_backend()
+ 
+     def connect(self, ep_in=-1, ep_out=-1, devclass=0x2):
+         if self.connected:
+@@ -348,6 +353,19 @@ class UsbClass(DeviceClass):
+             # since the portconfig VID/PID check above is the real gate.
+             devices = usb.core.find(find_all=True, backend=self.backend)
+             dev = find_matching_device(devices)
++        if dev is None:
++            # Windows: a preloader with no driver bound (Code 28) is invisible to
++            # plain libusb but still enumerable through the UsbDk kernel filter.
++            # Try that backend up-front instead of only on "access denied".
++            usbdk = self._get_usbdk_backend()
++            if usbdk is not None:
++                try:
++                    dev = find_matching_device(usb.core.find(find_all=True, backend=usbdk) or [])
++                except usb.core.USBError as e:
++                    self.debug(f"UsbDk backend failed: {str(e)}")
++                if dev is not None:
++                    self.backend = usbdk
++                    self.info("Device found via UsbDk backend.")
+         if dev is not None:
+             self.device = dev
+             self.vid = dev.idVendor
+diff --git a/mtkclient/Library/DA/legacy/dalegacy_lib.py b/mtkclient/Library/DA/legacy/dalegacy_lib.py
+index 8786f0f..bd1607f 100644
+--- a/mtkclient/Library/DA/legacy/dalegacy_lib.py
++++ b/mtkclient/Library/DA/legacy/dalegacy_lib.py
+@@ -1,6 +1,7 @@
+ #!/usr/bin/python3
+ # -*- coding: utf-8 -*-
+ # (c) B.Kerler 2018-2025 GPLv3 License
++import hashlib
+ import logging
+ import os
+ import sys
+@@ -331,21 +332,58 @@ class DALegacy(metaclass=LogBase):
+                 for i in range(0, nand_id_count):
+                     nand_ids.append(unpack(">H", self.usbread(2))[0])
+                 if self.daconfig.emi is not None:  # toDo
+-                    self.usbwrite(self.Cmd.ENABLE_DRAM)  # E8
+-                    if self.daconfig.emiver == 0:
+-                        self.usbwrite(pack(">I", 0xFFFFFFFF))
+-                    else:
+-                        self.usbwrite(pack(">I", self.daconfig.emiver))
+-                    ret = self.usbread(1)
+-                    if ret == self.Rsp.NACK:
+-                        self.error("EMI Config not accepted :( Make sure to provide a valid preloader.")
+-                        sys.exit()
++                    # Try every bundled MT6737M EMI config until the DA accepts one
++                    # (the 9-byte match above can pick a wrong preloader; the DA
++                    # simply NACKs and stays alive, so we can retry in place).
++                    emi_candidates = []
++                    if hwcode == 0x335 and os.environ.get("K8_EMI_BRUTE", "1") == "1":
++                        pdir = os.path.join(self.pathconfig.get_loader_path(), 'Preloader')
++                        for root, dirs, files in os.walk(pdir):
++                            for file in files:
++                                if '6737' not in file:
++                                    continue
++                                emi_candidates.append(os.path.join(root, file))
++                    tried = 0
++                    while True:
++                        self.usbwrite(self.Cmd.ENABLE_DRAM)  # E8
++                        if self.daconfig.emiver == 0:
++                            self.usbwrite(pack(">I", 0xFFFFFFFF))
++                        else:
++                            self.usbwrite(pack(">I", self.daconfig.emiver))
++                        ret = self.usbread(1)
++                        if ret == self.Rsp.NACK:
++                            if emi_candidates:
++                                nxt = emi_candidates.pop(0)
++                                tried += 1
++                                self.warning(f"EMI NACK, trying next: {os.path.basename(nxt)} ({tried})")
++                                self.daconfig.extract_emi(nxt)
++                                if self.daconfig.emi is None:
++                                    continue
++                                continue
++                            self.error("EMI Config not accepted :( Make sure to provide a valid preloader.")
++                            sys.exit()
++                        break
+                     if ret == self.Rsp.ACK:
+                         self.info(f"Sending dram info ... EMI-Version {hex(self.daconfig.emiver)}")
+                         if self.daconfig.emiver in [0xF, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15]:
+                             dramlength = unpack(">I", self.usbread(0x4))[0]  # 0x000000BC
+                             self.info(f"RAM-Length: {hex(dramlength)}")
+                             self.usbwrite(self.Rsp.ACK)
++                            # K8 (hwcode 0x335): the EMI blob from m_extract_emi (MTK_BIN+0xC) is
++                            # exactly N*0xBC-byte entries, entry k at emi[k*0xBC]. The DA picks an
++                            # entry by memcmp(detected_id, entry+0x10, 9) but the IDs are stored in
++                            # reversed 4-byte groups, so it ALWAYS falls back to index 0. To make the
++                            # DA use candidate k, send ONLY that entry (188 bytes, parsed as 1 entry,
++                            # index 0 = candidate). K8_EMI_ENTRY = k (default: off, send full blob).
++                            if hwcode == 0x335 and os.environ.get("K8_EMI_ENTRY") not in (None, ""):
++                                _e = bytes(self.daconfig.emi)
++                                _n = len(_e) // 0xBC
++                                _k = int(os.environ["K8_EMI_ENTRY"])
++                                assert 0 <= _k < _n, f"K8_EMI_ENTRY={_k} out of 0..{_n-1}"
++                                _cand = _e[_k * 0xBC: (_k + 1) * 0xBC]
++                                assert len(_cand) == 0xBC and _cand[:4] == b"\x00\x00\x00\x00" and _cand[4:6] == b"\x03\x02", f"EMI entry {_k} misaligned: {_cand[:8].hex()}"
++                                self.info(f"[K8] EMI single entry #{_k}/{_n}: id={_cand[0x13:0x19]!r} len=0xBC")
++                                self.daconfig.emi = _cand
+                             lendram = len(self.daconfig.emi)
+                             if hwcode != 0x8127:
+                                 self.usbwrite(pack(">I", lendram))
+@@ -375,8 +413,14 @@ class DALegacy(metaclass=LogBase):
+                         checksum = unpack(">H", self.usbread(2))[0]  # 0x440C
+                         self.info("Checksum: %04X" % checksum)
+                         self.usbwrite(self.Rsp.ACK)
+-                        self.usbwrite(pack(">I", 0x80000001))  # Send DRAM config
+-                        m_ext_ram_ret = unpack(">I", self.usbread(4))[0]  # 0x00000000 S_DONE
++                        self.usbwrite(pack(">I", int(os.environ.get("K8_DRAM_CFG", "0x80000001"), 16)))  # Send DRAM config
++                        _ret = self.usbread(4)
++                        if _ret[:1] == b"\x5a":
++                            _msg = (_ret[1:] + self.usbread(128)).decode("latin1").rstrip("\x00")
++                            self.error("[K8] DA1 ASSERT: " + _msg)
++                            self.mtk.port.close(reset=False)
++                            return False
++                        m_ext_ram_ret = unpack(">I", _ret)[0]  # 0x00000000 S_DONE
+                         self.info(f"M_EXT_RAM_RET : {m_ext_ram_ret}")
+                         if m_ext_ram_ret != 0:
+                             self.error("Preloader error: 0x%X => %s" % (m_ext_ram_ret, self.eh.status(m_ext_ram_ret)))
+@@ -388,6 +432,27 @@ class DALegacy(metaclass=LogBase):
+                         self.info(f"M_EXT_RAM_CHIP_SELECT : {hex(m_ext_ram_chip_select)}")
+                         m_ext_ram_size = unpack(">Q", self.usbread(8))[0]  # 0x80000000
+                         self.info(f"M_EXT_RAM_SIZE : {hex(m_ext_ram_size)}")
++                        if hwcode == 0x335 and os.environ.get("K8_ECHO") == "1":
++                            time.sleep(0.3)
++                            _probe = bytes.fromhex(os.environ.get("K8_ECHO_BYTES", "a5"))
++                            self.usbwrite(_probe)
++                            time.sleep(0.3)
++                            _e = b""
++                            _t0 = time.time()
++                            while time.time() - _t0 < 5.0 and len(_e) < len(_probe):
++                                _b = self.usbread(len(_probe) - len(_e))
++                                if _b: _e += _b
++                                else: time.sleep(0.02)
++                            self.info(f"[K8] ECHO test: sent {_probe.hex()}, got {_e.hex() or '(nothing)'} <- RX {'ALIVE' if _e == _probe else 'DEAD/BROKEN'} (real 0x206xxx stack)")
++                        if hwcode == 0x335 and any(os.environ.get(k) == "1" for k in ("K8_DA1_M0", "K8_DA1_M3", "K8_DA1_M5")):
++                            time.sleep(0.3)
++                            _mk = b""
++                            _t0 = time.time()
++                            while time.time() - _t0 < 3.0 and len(_mk) < 2:
++                                _b = self.usbread(2 - len(_mk))
++                                if _b: _mk += _b
++                                else: time.sleep(0.02)
++                            self.info(f"[K8] DA1 markers after SIZE: {_mk.hex() or '(none)'} (expect 6e [+8d or 00 w/ M2])")
+                         if self.daconfig.emiver in [0x0D]:
+                             self.usbread(4)  # 00000003
+                             # Raw_0
+@@ -526,26 +591,38 @@ class DALegacy(metaclass=LogBase):
+         return False
+ 
+     def read_flash_info(self):
+-        self.daconfig.legacy_storage.nor = Legacy_NorInfo(self.usbread(0x1C))
+-        data = self.usbread(0x11)
++        _t0 = time.time()
++
++        def _rd(n, tag):
++            if n <= 0:
++                self.info("Warning !")
++                return b""
++            d = (self._k8_read_bounded(n, float(os.environ.get("K8_INFO_TIMEOUT", "20")), f"flashinfo {tag}")
++                 if self.config.hwcode == 0x335 else self.usbread(n))
++            if self.config.hwcode == 0x335:
++                self.info(f"[K8] flashinfo {tag}: usbread({n:#x}) -> {len(d)} bytes +{time.time() - _t0:.2f}s: "
++                          f"{bytes(d).hex()}")
++            return d
++        self.daconfig.legacy_storage.nor = Legacy_NorInfo(_rd(0x1C, "nor"))
++        data = _rd(0x11, "nand")
+         self.daconfig.legacy_storage.nand = Legacy_NandInfo64(data)
+         nandcount = self.daconfig.legacy_storage.nand.m_nand_flash_id_count
+         if nandcount == 0:
+             self.daconfig.legacy_storage.nand = Legacy_NandInfo32(data)
+             nandcount = self.daconfig.legacy_storage.nand.m_nand_flash_id_count
+-            nc = data[-4:] + self.usbread(nandcount * 2 - 4)
++            nc = data[-4:] + _rd(nandcount * 2 - 4, "nc32")
+         else:
+-            nc = self.usbread(nandcount * 2)
++            nc = _rd(nandcount * 2, "nc")
+         m_nand_dev_code = unpack(">" + str(nandcount) + "H", nc)
+         self.daconfig.legacy_storage.nand.m_nand_flash_dev_code = m_nand_dev_code
+-        self.daconfig.legacy_storage.nand.info2 = Legacy_NandInfo2(self.usbread(9))
+-        self.daconfig.legacy_storage.emmc = Legacy_EmmcInfo(self.config, self.usbread(0x5C))
+-        self.daconfig.legacy_storage.sdc = Legacy_SdcInfo(self.config, self.usbread(0x1C))
+-        self.daconfig.legacy_storage.flashconfig = Legacy_ConfigInfo(self.usbread(0x26))
++        self.daconfig.legacy_storage.nand.info2 = Legacy_NandInfo2(_rd(9, "info2"))
++        self.daconfig.legacy_storage.emmc = Legacy_EmmcInfo(self.config, _rd(0x5C, "emmc"))
++        self.daconfig.legacy_storage.sdc = Legacy_SdcInfo(self.config, _rd(0x1C, "sdc"))
++        self.daconfig.legacy_storage.flashconfig = Legacy_ConfigInfo(_rd(0x26, "cfg"))
+         if self.config.hwcode in [0x8127, 0x8163, 0x8590]:
+             status = self.usbread(4)
+             _ = status
+-        pi = PassInfo(self.usbread(0xA))
++        pi = PassInfo(_rd(0xA, "passinfo"))
+         if pi.ack == 0x5A:
+             return True
+         elif pi.m_download_status & 0xFF == 0x5A:
+@@ -568,6 +645,270 @@ class DALegacy(metaclass=LogBase):
+                 da1sig_len = self.daconfig.da_loader.region[1].m_sig_len
+                 bootldr.seek(da1offset)
+                 da1 = bootldr.read(da1size)
++                # K8 (hwcode 0x335): DA1 unconditionally runs a full-DRAM marker scan
++                # (0x2014dc, 16KB step over 1GB) before it accepts stage 2. With the
++                # fallback EMI config that scan stalls the bus. K8_DA1_NOSCAN=1 patches the
++                # step immediate to 0x40000000 (>= range => zero iterations). DAA is off so
++                # BROM does not verify DA1; mtkclient recomputes SEND_DA checksum anyway.
++                _k8_da1_len0 = len(da1)
++                if self.config.hwcode == 0x335 and os.environ.get("K8_DA1_NOSCAN") == "1":
++                    _da1 = bytearray(da1)
++                    _off = 0x1318
++                    if _da1[_off:_off + 4] == bytes.fromhex("4ff48042"):
++                        _da1[_off:_off + 4] = bytes.fromhex("4ff08042")
++                        da1 = bytes(_da1)
++                        self.info("[K8] DA1 patched: DRAM scan step 0x4000 -> 0x40000000 (scan skipped)")
++                    else:
++                        self.warning(f"[K8] DA1 patch site mismatch: {_da1[_off:_off+4].hex()}")
++                # Advisor markers (blob offsets, little-endian halfword order):
++                #  M0 @0x1338: bl printf -> bl send_byte  (r0=0x211c6e) => sends 0x6E right after
++                #      the DRAM scan, BEFORE any write to 0x40100000.
++                #  M3 @0x0f18: movs r5,0; ldr r3,[r4,#0x24] -> ldr r3,[r4,#0x10]; blx r3
++                #      => send_byte(r0) on entry to LoadDAToDRAM (r0 = last memcpy dst).
++                #  M2 @0x134c: b 0x2013c2 => skip the whole DA2 param block (0x40100000 writes).
++                # M3 fixed (8 bytes): send_byte(r0) then RESTORE recv_word for the first word.
++                # The 4-byte variant left 0x200f1c 'blx r3' calling send_byte's clobbered r3.
++                for _name, _off, _orig, _new in (("K8_DA1_M0", 0x1338, "00f0c2fb", "08f01cfd"),
++                                                 ("K8_DA1_M3", 0x0f18, "0025636a9847636a", "23699847636a9847"),
++                                                 ("K8_DA1_M2", 0x134c, "2349e82f", "39e000bf"),
++                                                 ("K8_DA1_M5", 0x13c2, "fff7a5fd", "08f0d7fc"),
++                                                 ("K8_DA1_M6", 0x133c, "039b2946", "41e000bf"),
++                                                 ("K8_DA1_PRINTF_NOOP", 0x1ac0, "0fb4f8b5", "704700bf"),
++                                                 ("K8_DA1_M0R", 0x1338, "00f0c2fb", "08f0ecfd"),
++                                                 ("K8_DA1_M7", 0x133c, "039b2946", "08f01afd"),
++                                                 ("K8_DA1_M0R2", 0x1338, "00f0c2fb", "05f0bcfa"),
++                                                 ("K8_DA1_M7B", 0x133c, "039b2946", "05f0c0fa"),
++                                                 # recv_byte (0x206590) error path: status bit7/bit1 set => drain+FIFO then
++                                                 # `b .` forever (0x65a2..0x65bf). Replace with: send_byte(status) then
++                                                 # continue on the normal RXRDY path at 0x65c0. recv_block's reader
++                                                 # (0x2065d0) already tolerates those bits, which is why the EMI phase
++                                                 # works but recv_word x3 at stage 2 hangs.
++                                                 ("K8_DA1_RXFIX", 0x65a2,
++                                                  "00234362436a1f2b08d84188c90705d5591c4162034411781971f3e7fee7",
++                                                  "0eb5191c021c00f038f8101cbde80e4005e000bf00bf00bf00bf00bf00bf"),
++                                                  # TAILACK (run 25): the ACK of the LAST stage-2 packet becomes 0x5B so the
++                                                  # host can tell DA1's ACK from anything sent later (the unexplained 0x5A).
++                                                  ("K8_DA1_TAILACK", 0x0f8c, "5a20", "5b20"),
++                                                  # JMPMARK (needs K8_DA1_STAT=1): right before 'blx r7' (SHA1 passed) DA1
++                                                  # sends 'DA <status>' through the STAT sender instead of the noped print.
++                                                  # run 28: the call goes to the JMPSTUB below (0x201ba0) instead of 0x201b48.
++                                                  ("K8_DA1_JMPMARK", 0x0fde, "00f06ffd", "00f0dffd"),
++                                                  # JMPFLUSH (run 41): the PRODUCTION jump stub - no markers at all. Run 39 (JMPSTUB v5)
++                                                  # reached DA2's hello, run 40 (same DA1 patches but the probe stub removed) hung right after
++                                                  # 'blx r7'. The only functional difference: the probe stub ran ICIALLU+DSB+ISB before the
++                                                  # jump. So the CPU's instruction cache holds stale lines for 0x40000000.. and DA1 must
++                                                  # flush them before executing DA2 from DRAM. 18B: mov.w r0,#0 ; mcr p15,0,r0,c7,c5,0 ;
++                                                  # dsb sy ; isb sy ; bx lr. Switched on by K8_DA1_JMPFLUSH=1 (JMPMARK site included).
++                                                  ("K8_DA1_JMPFLUSH", 0x1ba0,
++                                                   "782b23d1eb07276851bf231d676804f10803",
++                                                   "4ff0000007ee150fbff34f8fbff36f8f7047"),
++                                                  # JMPSTUB (run 28; v3 = 72B over the rest of printf's dead body):
++                                                  # v2 (run 31): every byte goes through [r4+0x10] = DA1's ACTIVE send function (the same call
++                                                  #   the packet ACKs use) - runs 29/30 proved that a direct 'blx 0x206865' from a stub hangs.
++                                                  #   v5 (run 36): 'DA' ; ICIALLU+DSB+ISB ; clear the magic slot 0x201BF8 (dead printf literal in
++                                                  #   SRAM) ; blx probe ; 'E7' + the 4 bytes now in the slot. The probe (ARM, in the DA2 string
++                                                  #   area) stores 0x600D600D there and returns. Magic present = DRAM code really executed and
++                                                  #   returned; zeros = the fetch aborted and some handler swallowed it (E7 was a false positive).
++                                                  ("K8_DA1_JMPSTUB", 0x1ba0,
++                                                   "782b23d1eb07276851bf231d676804f10803b51c1c1d1868013510b10821fff766ff38460821fff762ff0fe02020fff725ff0be05a780a2a04bf023306930d20fff71cff0a20fff733ff35462e4670e7bde8f840",
++                                                   "7fb52569da20a8474ff0000007ee150fbff34f8fbff36f8f40f6f830c0f22000002101600a48804740f6f830c0f220000668e720a8473046a8474fea1620a8474fea1640a8474fea1660a8477fbd00bfb4c60240"),
++                                                  # SHA1MARK (run 30, needs PRINTF_NOOP, conflicts with WDOG - same dead bytes 0x201ac4):
++                                                  #   run 29 died silently after the tail ACK (not even 'DA'), i.e. either the SHA1 compare
++                                                  #   failed (death loop 0x200fd4) or the JMPSTUB's first send hung. 0x200f92 (noped print
++                                                  #   right after the ACK, before memset/SHA1) -> stub B sends 0xE5 through [r4+0x10] (r4 =
++                                                  #   table there); the mismatch loop's noped print (0x200fcc) -> stub A sends r3 (computed
++                                                  #   digest byte) then r2 (expected byte), 20 pairs, via the table.
++                                                  #   run 30: E5 never showed because the HOST skipped it: the final poll snapped
++                                                  #   consumed0 = len(rx) AFTER the byte had landed (sent ~100us behind the tail ACK).
++                                                  ("K8_DA1_SHA1MARK_STUBA", 0x1ac4,
++                                                   "4c4b1b78002b00f09180002607ac069b1878002800f0",
++                                                   "0fb548f2a010c0f22100006919468047114680470fbd"),
++                                                  ("K8_DA1_SHA1MARK_STUBB", 0x1ae0,
++                                                   "0102069276d0252802d0",
++                                                   "0fb52369e52098470fbd"),
++                                                  ("K8_DA1_SHA1MARK_E5", 0x0f92, "00f095fd", "00f0a5fd"),
++                                                  ("K8_DA1_SHA1MARK_DIG", 0x0fcc, "00f078fd", "00f07afd")):
++                    # JMPSTUB is mandatory for JMPMARK (run 28: without it 'bl 0x201ba0' ran into the
++                    # middle of printf's dead body: no marker at all). Both switch on K8_DA1_JMPMARK.
++                    if os.environ.get(_name) == "1" or (_name == "K8_DA1_JMPSTUB"
++                                                         and os.environ.get("K8_DA1_JMPMARK") == "1") \
++                            or (_name == "K8_DA1_JMPMARK" and os.environ.get("K8_DA1_JMPFLUSH") == "1") \
++                            or (_name.startswith("K8_DA1_SHA1MARK") and os.environ.get("K8_DA1_SHA1MARK") == "1"):
++                        _d = bytearray(da1)
++                        _n = len(bytes.fromhex(_orig))
++                        if _d[_off:_off + _n] == bytes.fromhex(_orig):
++                            _d[_off:_off + _n] = (bytes.fromhex(_new) + bytes(_n))[:_n]
++                            da1 = bytes(_d)
++                            self.info(f"[K8] DA1 {_name} applied @{_off:#x} ({_n}B)")
++                        else:
++                            self.warning(f"[K8] DA1 {_name} site mismatch: {_d[_off:_off+_n].hex()}")
++                            if _name in ("K8_DA1_JMPSTUB", "K8_DA1_JMPFLUSH"):
++                                raise RuntimeError(f"[K8] {_name} site mismatch - JMPMARK would jump into garbage, run void")
++                if os.environ.get("K8_DA1_JMPMARK") == "1" and os.environ.get("K8_DA1_JMPFLUSH") == "1":
++                    raise RuntimeError("[K8] K8_DA1_JMPMARK and K8_DA1_JMPFLUSH are exclusive (same stub site 0x201ba0)")
++                if os.environ.get("K8_DA1_JMPMARK") == "1" and os.environ.get("K8_DA1_STAT") != "1":
++                    raise RuntimeError("[K8] K8_DA1_JMPMARK needs K8_DA1_STAT=1 (0x201b48 must be the STAT sender)")
++                if os.environ.get("K8_DA1_SHA1MARK") == "1":
++                    if os.environ.get("K8_DA1_PRINTF_NOOP") != "1" or os.environ.get("K8_DA1_WDOG") == "1":
++                        raise RuntimeError("[K8] K8_DA1_SHA1MARK needs K8_DA1_PRINTF_NOOP=1 and no K8_DA1_WDOG (dead bytes 0x201ac4)")
++                # K8_DA1_WDOG=1 (use INSTEAD of RXFIX): both recv_byte wait paths (bit0 clear
++                # at 0x65c4 and bit7/bit1 set at 0x65a2) jump to a stub placed in printf's
++                # dead body (needs K8_DA1_PRINTF_NOOP=1). The stub sends the USB status
++                # register to the host every 4096 polls (counter in ctx+0x24) and resumes
++                # polling, so the host sees exactly what DA1 sees while it waits.
++                if os.environ.get("K8_DA1_WDOG") == "1":
++                    _d = bytearray(da1)
++                    for _off, _orig, _new in (
++                            (0x1ac4, "4c4b1b78002b00f09180002607ac069b1878002800f08a800d2803f10102069276d0",
++                             "0eb5436a013343624ff6ff710b4002d1117d04f0a1fdbde80e4004f058bd00000000"),
++                            (0x65a2, "00234362436a1f2b08d84188c90705d5591c4162034411781971f3e7fee7",
++                             "fbf78fba00bf00bf00bf00bf00bf00bf00bf00bf00bf00bf00bf00bf00bf"),
++                            (0x65c4, "e5d5", "edd5")):
++                        _n = len(bytes.fromhex(_orig))
++                        if _d[_off:_off + _n] == bytes.fromhex(_orig):
++                            _d[_off:_off + _n] = (bytes.fromhex(_new) + bytes(_n))[:_n]
++                            self.info(f"[K8] DA1 WDOG applied @{_off:#x} ({_n}B)")
++                        else:
++                            self.warning(f"[K8] DA1 WDOG site mismatch @{_off:#x}: {_d[_off:_off+_n].hex()}")
++                    da1 = bytes(_d)
++                # K8_DA1_RXTOL=1: make recv_byte behave like recv_block's tolerant reader:
++                # status bit7/bit1 no longer take the "drain FIFO + hang forever" path,
++                # recv_byte just keeps polling bit0. (0x659a bmi -> nop, 0x65a0 bpl -> b)
++                if os.environ.get("K8_DA1_RXTOL") == "1":
++                    _d = bytearray(da1)
++                    for _off, _orig, _new in ((0x659a, "02d4", "00bf"), (0x65a0, "0ed5", "0ee0")):
++                        if _d[_off:_off + 2] == bytes.fromhex(_orig):
++                            _d[_off:_off + 2] = bytes.fromhex(_new)
++                            self.info(f"[K8] DA1 RXTOL applied @{_off:#x} (2B)")
++                        else:
++                            self.warning(f"[K8] DA1 RXTOL site mismatch @{_off:#x}: {_d[_off:_off+2].hex()}")
++                    da1 = bytes(_d)
++                # K8_DA1_TRACE=1: three markers on the real USB stack to localise the stage-2 hang:
++                #   11 A8  right after the EMI reply, before the DRAM write block (0x1338: printf -> send_word)
++                #   7E     right before LoadDAToDRAM, i.e. after the DRAM write block (0x13c2: bl stub)
++                #   A5     right after the 3 recv_word calls (use together with K8_DA1_PROBE=1)
++                # Stub lives in printf's dead body (needs K8_DA1_PRINTF_NOOP=1), after the WDOG stub.
++                if os.environ.get("K8_DA1_TRACE") == "1":
++                    _d = bytearray(da1)
++                    for _off, _orig, _new in (
++                            (0x1338, "00f0c2fb", "05f0c2fa"),
++                            (0x13c2, "fff7a5fd", "00f090fb"),
++                            (0x1ae6, "252802d00a287bd176e058789a1c0692751c632849d00fd8",
++                             "0fb548f2a013c0f221031b697e209847bde80f40fff709ba")):
++                        if _d[_off:_off + len(bytes.fromhex(_orig))] == bytes.fromhex(_orig):
++                            _d[_off:_off + len(bytes.fromhex(_orig))] = (bytes.fromhex(_new) + bytes(len(bytes.fromhex(_orig))))[:len(bytes.fromhex(_orig))]
++                            self.info(f"[K8] DA1 TRACE applied @{_off:#x} ({len(bytes.fromhex(_new))}B)")
++                        else:
++                            self.warning(f"[K8] DA1 TRACE site mismatch @{_off:#x}: {_d[_off:_off+4].hex()}")
++                    da1 = bytes(_d)
++                # K8_DA1_TRACE2=1 (needs PRINTF_NOOP + NOSCAN): two more markers around the
++                # post-EMI code, to tell "hangs in the 0x200d28 check" from "never returns
++                # from the EMI handler" from "blocks in the first send_word":
++                #   E2  at 0x1318 (main, right after the EMI handler returned): mov.w r2 -> bl E2 stub
++                #       (stub sends E2 and restores r2 = 0x40000000 so NOSCAN semantics are kept)
++                #   E1  in the 0x200d7c error branch (printf -> bl E1 stub): stub sends E1 and
++                #       continues at 0x200d44 instead of hanging on `b .`
++                if os.environ.get("K8_DA1_TRACE2") == "1":
++                    _d = bytearray(da1)
++                    for _off, _orig, _new in (
++                            (0x0d80, "00f09efe", "00f0d2fe"),
++                            (0x1b10, "1cd058285ad12068261d082112e0732827d004d86428",
++                             "03b5e220024b1b6998474ff0804203bda0812100"),
++                            (0x1b28, "6c2836d04ee075281ad078284ad12068261d002102e02068",
++                             "0fb5e120034b1b699847bde80f40fff705b900bfa0812100")):
++                        if _d[_off:_off + len(bytes.fromhex(_orig))] == bytes.fromhex(_orig):
++                            _d[_off:_off + len(bytes.fromhex(_orig))] = (bytes.fromhex(_new) + bytes(len(bytes.fromhex(_orig))))[:len(bytes.fromhex(_orig))]
++                            self.info(f"[K8] DA1 TRACE2 applied @{_off:#x} ({len(bytes.fromhex(_new))}B)")
++                        else:
++                            self.warning(f"[K8] DA1 TRACE2 site mismatch @{_off:#x}: {_d[_off:_off+4].hex()}")
++                    da1 = bytes(_d)
++                # K8_DA1_TRACE3=1 (needs PRINTF_NOOP + NOSCAN): TX-independent markers. Every other
++                # marker goes through send_byte (waits for TX-ready bit5), so if TX-ready is stuck we
++                # see nothing no matter where DA1 is. These stubs write straight into the FIFO data
++                # register (ctx->[0x34] = USB base, status at +0x14) without checking bit5:
++                #   E3  at the entry of the post-EMI block 0x200d28 (stub redoes the 2 replaced ins)
++                #   <status> E2  at 0x1318, right after the EMI handler returned (stub keeps r2=NOSCAN)
++                # Stubs live in printf's dead body after the TRACE2 stubs (0x201b40 / 0x201b5c).
++                if os.environ.get("K8_DA1_TRACE3") == "1":
++                    _d = bytearray(da1)
++                    for _off, _orig, _new in (
++                            (0x1318, "4ff08042", "00f012fc"),
++                            (0x0d28, "174b37b5", "00f018ff"),
++                            (0x1b40, "261d0221fff7a3ff34464fe02068261d0421f7e7261d2468002c03da",
++                             "0fb5054b1b685b6b197d1970e22119704ff080420fbd00bff8a82100"),
++                            (0x1b5c, "64422d20fff75cff204601e02068261dfff77cffeae7261d24682378002be5d0",
++                             "03b5064b1b685b6be3211970bde80340014b37b5704700bf54892100f8a82100")):
++                        if _d[_off:_off + len(bytes.fromhex(_orig))] == bytes.fromhex(_orig):
++                            _d[_off:_off + len(bytes.fromhex(_orig))] = (bytes.fromhex(_new) + bytes(len(bytes.fromhex(_orig))))[:len(bytes.fromhex(_orig))]
++                            self.info(f"[K8] DA1 TRACE3 applied @{_off:#x} ({len(bytes.fromhex(_new))}B)")
++                        else:
++                            self.warning(f"[K8] DA1 TRACE3 site mismatch @{_off:#x}: {_d[_off:_off+4].hex()}")
++                    da1 = bytes(_d)
++                # K8_DA1_PROBE=1: after the 3 recv_word calls in LoadDAToDRAM, DA1 runs a
++                # printf loop before sending 0x5A. Replace that loop (blob 0xf40..0xf4b) with
++                # send_byte(0xA5) so we can tell recv_word-hang from printf-hang.
++                if self.config.hwcode == 0x335 and os.environ.get("K8_DA1_PROBE") == "1":
++                    _da1 = bytearray(da1)
++                    _off = 0xf40
++                    if _da1[_off:_off + 12] == bytes.fromhex("2c48013500f0bcfd4d45f9d9"):
++                        _da1[_off:_off + 12] = bytes.fromhex("2369a5209847") + b"\x00\xbf" * 3
++                        da1 = bytes(_da1)
++                        self.info("[K8] DA1 probe: send 0xA5 after recv_word x3 (printf loop replaced)")
++                    else:
++                        self.warning(f"[K8] DA1 probe site mismatch: {_da1[_off:_off+12].hex()}")
++                # K8_DA1_STAT=1 (needs PRINTF_NOOP + NOSCAN; NOT together with M0/M0R/M0R2/M7B/TRACE/
++                # TRACE2/TRACE3): stubs in printf's dead body send two bytes through send_byte (so TX
++                # is reliable), TAG then the raw USB status byte (bit7 ? / bit6 ? / bit5 TX-ready /
++                # bit0 RX-ready):
++                #   DC <st>  at 0x1318  = EMI handler returned, before the RAM access test (scan)
++                #   FC <st>  at 0x1338  = scan passed (with NOSCAN always), before LoadDAToDRAM
++                #   DA <st>  at 0x200f16 = inside LoadDAToDRAM right before the first recv_word;
++                #                         then this stub drains up to 8 stale RX bytes (bit0 set)
++                #                         and sets r4=table / r5=0 as the replaced instructions did.
++                if os.environ.get("K8_DA1_STAT") == "1":
++                    if any(os.environ.get(_k) == "1" for _k in ("K8_DA1_M0", "K8_DA1_M0R", "K8_DA1_M0R2", "K8_DA1_M7B", "K8_DA1_TRACE", "K8_DA1_TRACE2", "K8_DA1_TRACE3")):
++                        raise RuntimeError("[K8] DA1 STAT conflicts with M0/M0R/M0R2/M7B/TRACE/TRACE2/TRACE3")
++                    _d = bytearray(da1)
++                    for _off, _orig, _new in (
++                            (0x1318, "4ff08042", "00f0fafb"),
++                            (0x1338, "00f0c2fb", "00f0eafb"),
++                            (0x0f16, "354c0025", "00f017fe"),
++                            (0x1b10, "1cd058285ad12068261d082112e0732827d004d8642815d06c2836d04ee075281ad078284ad12068261d002102e02068261d0221fff7a3ff",
++                             "3fb548f2a013c0f221034af6f800c0f221000268526b147d1b697146c0200843984748f2a013c0f221031b692000984744f2000102913fbd"),
++                            (0x1b48, "34464fe02068261d0421f7e7261d2468002c03da64422d20fff75cff204601e02068261dfff77cffeae7261d24682378002be5d00a2b02d10d20fff74bff14f8010bfff761fff2e72078261dfff75cffd6e7da1c9b780692",
++                             "3fb548f2a013c0f221034af6f800c0f221000268526b147d1b69da20984748f2a013c0f221031b69200098474af6f800c0f221000268526b0821147d14f0010f02d013780139f8d148f2a011c0f221010491002105913fbd")):
++                        _n = len(bytes.fromhex(_orig))
++                        assert len(bytes.fromhex(_new)) == _n, f"STAT patch @{_off:#x}: new {len(bytes.fromhex(_new))} != orig {_n}"
++                        if _d[_off:_off + _n] == bytes.fromhex(_orig):
++                            _d[_off:_off + _n] = bytes.fromhex(_new)
++                            self.info(f"[K8] DA1 STAT applied @{_off:#x} ({_n}B)")
++                        else:
++                            raise RuntimeError(f"[K8] DA1 STAT site mismatch @{_off:#x}: {_d[_off:_off+4].hex()} - run void")
++                    da1 = bytes(_d)
++                # JMPMARK calls 0x201ba0: the JMPSTUB must physically be there (run 28 was void: the stub's
++                # env switch was not set, so the call landed in the middle of printf's dead body).
++                if self.config.hwcode == 0x335 and os.environ.get("K8_DA1_JMPMARK") == "1":
++                    if da1[0x1ba1:0x1ba2] != b"\xb5" or pack("<I", self._K8_DA2_PROBE) not in da1[0x1ba0:0x1bf4]:
++                        raise RuntimeError(f"[K8] JMPSTUB missing at 0x201ba0 ({da1[0x1ba0:0x1ba4].hex()}) or probe literal "
++                                           f"{self._K8_DA2_PROBE:#x} not in it - run void")
++                    if da1[0x0fde:0x0fe2] != bytes.fromhex("00f0dffd"):
++                        raise RuntimeError(f"[K8] JMPMARK not pointing at 0x201ba0 ({da1[0xfde:0xfe2].hex()}) - run void")
++                if self.config.hwcode == 0x335 and os.environ.get("K8_DA1_JMPFLUSH") == "1":
++                    if da1[0x1ba0:0x1bb2] != bytes.fromhex("4ff0000007ee150fbff34f8fbff36f8f7047"):
++                        raise RuntimeError(f"[K8] JMPFLUSH stub missing at 0x201ba0 ({da1[0x1ba0:0x1bb2].hex()}) - run void")
++                    if da1[0x0fde:0x0fe2] != bytes.fromhex("00f0dffd"):
++                        raise RuntimeError(f"[K8] JMPFLUSH: site 0x200fde not pointing at 0x201ba0 ({da1[0xfde:0xfe2].hex()}) - run void")
++                # K8 integrity: a patch whose new bytes are shorter/longer than its orig bytes
++                # used to shift the whole image (run 5, 23rd plug). Never upload a shifted image.
++                if self.config.hwcode == 0x335:
++                    if len(da1) != _k8_da1_len0:
++                        raise RuntimeError(f"[K8] DA1 image length changed by patches: {len(da1)} != {_k8_da1_len0}")
++                    self.info(f"[K8] DA1 final image: {len(da1)} bytes, md5 {__import__('hashlib').md5(da1).hexdigest()[:12]}")
++                    _dump = os.environ.get("K8_DA1_DUMP")
++                    if _dump:
++                        with open(_dump, "wb") as _f:
++                            _f.write(da1)
++                        self.info(f"[K8] DA1 final image dumped to {_dump}")
+                 # ------------------------------------------------
+                 da2offset = self.daconfig.da_loader.region[2].m_buf
+                 da2sig_len = self.daconfig.da_loader.region[2].m_sig_len
+@@ -593,6 +934,56 @@ class DALegacy(metaclass=LogBase):
+                         self.daconfig.da2 = da2
+                 else:
+                     self.daconfig.da2 = da2
++                # K8 (27th plug): DA2 trace. DA2 main runs 10 calls back to back after the host ACK
++                # (0x4000aba2..0x4000abde) and run 8 died silently in there (USB gone, no storage info).
++                # Every `bl site` is redirected to a 20-byte Thumb stub that first pushes, sends 0xC1+n through
++                # DA1's own send_byte (0x20661c, SRAM, controller level) and then b.w's to the original target.
++                # Stubs overwrite dead bootloader-download strings in DA2 rodata. DA1's SHA1 is recomputed.
++                # K8 (28th plug): K8_DA2_DA1IO=1 - DA2's own USB backend never delivers RX on the K8 (its
++                # recv_byte 0x4001a81d waits forever on ring buffer 0x400528d8 fed by pump 0x40019c24;
++                # runs 9/10: DA2 sends 0x5A, then silence, watchdog reset ~30 s later, no matter when the
++                # host ACKs). DA1's BROM-style polling driver (table 0x2181a0, same 15-entry layout as
++                # DA2's table 0x40046d9c) is proven to work on this board, so: skip DA2's backend selection
++                # (bl 0x40009c80 at 0x4000ab90 -> stub) and copy DA1's table over DA2's. The two later
++                # re-installs (bl 0x40009124 at 0x4000a366 / 0x4000a408, cable-replug handlers) go to the
++                # same stub. The stub itself replaces DA2's dead UART-table installer at 0x40009bc2.
++                # run 41: the hello-byte patch must not depend on the trace switches any more - the
++                # production config (JMPFLUSH, no probes) needs K8_DA2_HELLO too, otherwise DA2 says the
++                # stock 0x5A and the host's hello wait (want=0x5C) ignores the live DA2.
++                if self.config.hwcode == 0x335 and (os.environ.get("K8_DA2_TRACE") == "1"
++                                                    or os.environ.get("K8_DA2_DA1IO") in ("1", "2")
++                                                    or bool(os.environ.get("K8_DA2_HELLO"))
++                                                    or os.environ.get("K8_DA2_MAINTRACE") == "1"):
++                    _orig = bytes(self.daconfig.da2)
++                    _hm, _hp = self.mtk.daloader.calc_da_hash(da1, _orig[:len(_orig) - da2sig_len])
++                    if _hm != 1 or _hp < 0:
++                        raise RuntimeError(f"[K8] DA2 patch: DA1 SHA1 slot not found (mode {_hm}, pos {_hp}) - run void")
++                    _da2t = _orig
++                    _notes = []
++                    if os.environ.get("K8_DA2_TRACE") == "1":
++                        _da2t = self._k8_da2_trace(_da2t)
++                        _notes.append("10 trace stubs")
++                    if os.environ.get("K8_DA2_DA1IO") == "1":
++                        _da2t = self._k8_da2_da1io(_da2t)
++                        _notes.append("DA1 I/O table")
++                    elif os.environ.get("K8_DA2_DA1IO") == "2":
++                        _da2t = self._k8_da2_da1io2(_da2t)
++                        _notes.append("DA1 I/O table v2 + RX snapshot/hook")
++                    if os.environ.get("K8_DA2_HELLO"):
++                        _da2t = self._k8_da2_hellobyte(_da2t)
++                        _notes.append(f"hello byte -> {int(os.environ.get('K8_DA2_HELLO'), 0) & 0xff:#04x}")
++                    if os.environ.get("K8_DA2_HELLOSCAN") == "1":
++                        _da2t = self._k8_da2_helloscan(_da2t)
++                        _notes.append("helloscan (tag all 0x5A senders)")
++                    if os.environ.get("K8_DA2_MAINTRACE") == "1":
++                        _da2t = self._k8_da2_maintrace(_da2t)
++                        _notes.append("maintrace (markers before init calls)")
++                    _da1 = bytearray(da1)
++                    _da1[_hp:_hp + 20] = hashlib.sha1(_da2t[:len(_da2t) - da2sig_len]).digest()
++                    da1 = bytes(_da1)
++                    self.daconfig.da2 = _da2t
++                    self.info(f"[K8] DA2 patched: {', '.join(_notes)}; da2 md5 {hashlib.md5(_da2t).hexdigest()[:12]}, "
++                              f"da1 md5 {hashlib.md5(da1).hexdigest()[:12]}, DA1 SHA1 slot @{_hp:#x} refreshed")
+                 if self.mtk.preloader.send_da(da1address, da1size, da1sig_len, da1):
+                     if self.mtk.preloader.jump_da(da1address):
+                         sync = self.usbread(1)
+@@ -635,11 +1026,23 @@ class DALegacy(metaclass=LogBase):
+             ackval += self.usbread(1)
+             self.info(f"ACK: {hexlify(ackval).decode('utf-8')}")
+             self.info("Setting stage 2 config ...")
++            self.info(f"[K8] emiver={hex(self.daconfig.emiver)} emilen={len(self.daconfig.emi)} hwcode={hex(self.config.hwcode)} bromver={self.mtk.config.bromver} blver={self.mtk.config.blver}")
+             if self.set_stage2_config(self.config.hwcode):
+                 self.info("Uploading stage 2...")
+                 # stage 2
+-                if self.brom_send(self.daconfig, self.daconfig.da2, 2):
+-                    if self.read_flash_info():
++                _sent2 = self.brom_send(self.daconfig, self.daconfig.da2, 2)
++                if self.config.hwcode == 0x335 and os.environ.get("K8_DA2_TRACE") == "1":
++                    # trace even when the hello wait failed (e.g. K8_DA2_HELLO=0x5c and DA2 sent 0x5a)
++                    _tr, _rest = self._k8_trace_read(float(os.environ.get("K8_DA2_TRACE_SECS", "10")))
++                    if _sent2 and _rest:
++                        if hasattr(self.mtk.port.cdc, "rxleft"):
++                            self.mtk.port.cdc.rxleft[0:0] = _rest  # storage info bytes already sent by DA2
++                        else:
++                            # SerialClass: push back through its read queue, one byte per item
++                            # (usbread() extends a whole queued item and would drop any surplus)
++                            for _b in _rest:
++                                self.mtk.port.cdc.queue.put(bytes([_b]))
++                if _sent2 and self.read_flash_info():
+                         if self.daconfig.storage.flashtype == "nand":
+                             self.daconfig.storage.flashsize = self.daconfig.legacy_storage.nand.m_nand_flash_size
+                         elif self.daconfig.storage.flashtype == "emmc" or self.daconfig.legacy_storage.emmc.m_emmc_ua_size != 0:
+@@ -897,6 +1300,531 @@ class DALegacy(metaclass=LogBase):
+             return True
+         return False
+ 
++    # ---------------------------------------------------------------- K8 DA2 trace (27th plug)
++    # `bl target` instructions in DA2 main (Thumb, load address 0x40000000), in execution order.
++    # Marker 0xC1+n is sent BEFORE call n, so the last marker seen = last call entered.
++    _K8_DA2_TRACE_SITES = (
++        (0x4000ABA2, 0x400091DC), (0x4000ABA6, 0x4000927C), (0x4000ABAA, 0x4000BF00),
++        (0x4000ABAE, 0x4000BB54), (0x4000ABBA, 0x4000B92C), (0x4000ABC6, 0x40009588),
++        (0x4000ABCA, 0x40009290), (0x4000ABCE, 0x40009CC4), (0x4000ABD2, 0x40009348),
++        (0x4000ABDE, 0x4000C23C))
++    _K8_DA2_STUB_BASE = 0x4002C434  # dead bootloader-download strings "BL_START".."----Send ack after bloader..."
++    _K8_DA1_SENDBYTE = 0x206865     # DA1 table[+0x10] wrapper (Thumb): byte in r0 -> mov r1,r0; ldr r0,=[0x21f8a8]; b 0x20661c
++    # (0x20661d is the LOW-LEVEL routine taking r0=I/O object, r1=byte. Calling it with the marker in r0 made it
++    #  load the object pointer from 0xC1+0x34 -> data abort -> every trace run (9/10/11/14) died in stub #1.)
++
++    def _k8_da2_trace(self, da2: bytes) -> bytes:
++        from keystone import Ks, KS_ARCH_ARM, KS_MODE_THUMB
++        ks = Ks(KS_ARCH_ARM, KS_MODE_THUMB)
++
++        def asm(src, addr):
++            enc, _ = ks.asm(src, addr)
++            return bytes(enc)
++
++        d = bytearray(da2)
++        T = self._K8_DA1_TABLE
++        if os.environ.get("K8_DA2_DA1IO") in ("1", "2"):
++            raise RuntimeError("[K8] K8_DA2_TRACE (24B stubs) overlaps the DA1IO v2 area 0x4002c4fc - use one")
++        for n, (site, target) in enumerate(self._K8_DA2_TRACE_SITES):
++            so = site - 0x40000000
++            orig = asm(f"bl {target:#x}", site)
++            if bytes(d[so:so + 4]) != orig:
++                raise RuntimeError(f"[K8] DA2 trace site mismatch @{site:#x}: {bytes(d[so:so + 4]).hex()} != {orig.hex()} - run void")
++            stub = self._K8_DA2_STUB_BASE + n * 24
++            # run 31: send through DA1's ACTIVE function [table+0x10] (0x209D75), never the raw MUSB
++            # wrapper 0x206865 - a direct call to that one hangs on the K8 (no marker ever arrived).
++            code = asm(f"""
++                push {{r0, r1, r2, r3, lr}}
++                movw r3, #{T & 0xFFFF:#x}
++                movt r3, #{T >> 16:#x}
++                ldr r3, [r3, #0x10]
++                movs r0, #{0xC1 + n}
++                blx r3
++                pop.w {{r0, r1, r2, r3, lr}}
++                b.w {target:#x}
++            """, stub)
++            if len(code) != 24:
++                raise RuntimeError(f"[K8] DA2 trace stub {n} is {len(code)}B, expected 24 - run void")
++            if not all(c in (0, 0x0A) or 0x20 <= c <= 0x7e for c in d[stub - 0x40000000:stub - 0x40000000 + 24]):
++                raise RuntimeError(f"[K8] DA2 trace stub area @{stub:#x} is not string rodata - run void")
++            d[stub - 0x40000000:stub - 0x40000000 + 24] = code
++            d[so:so + 4] = asm(f"bl {stub:#x}", site)
++        return bytes(d)
++
++    # ---------------------------------------------------------------- K8 DA2 I/O via DA1 (28th plug)
++    # DA2 main: `bl 0x40009c80` (0x4000ab90) selects DA2's own I/O backend (USB table from 0x40009124,
++    # whose RX never delivers on the K8). Redirect it - and the two cable-replug re-installs - to a stub
++    # that copies DA1's proven BROM-style table (0x2181a0, 15 entries, identical layout) over DA2's table.
++    _K8_DA2_DA1IO_SITES = (0x4000AB90, 0x4000A366, 0x4000A408)
++    _K8_DA2_DA1IO_TARGETS = (0x40009C80, 0x40009124, 0x40009124)
++    _K8_DA2_DA1IO_STUB = 0x40009BC2   # DA2's dead UART-table installer (only reachable from 0x40009c80)
++    _K8_DA1_IO_TABLE = 0x2181A0       # DA1/BROM I/O function table in SRAM (filled by DA1 0x200b9a)
++    _K8_DA2_IO_TABLE = 0x40046D9C     # DA2 I/O function table (.bss)
++
++    def _k8_da2_da1io(self, da2: bytes) -> bytes:
++        from keystone import Ks, KS_ARCH_ARM, KS_MODE_THUMB
++        ks = Ks(KS_ARCH_ARM, KS_MODE_THUMB)
++
++        def asm(src, addr):
++            enc, _ = ks.asm(src, addr)
++            return bytes(enc)
++
++        d = bytearray(da2)
++        s = self._K8_DA2_DA1IO_STUB
++        so = s - 0x40000000
++        if bytes(d[so:so + 4]) != bytes.fromhex("46f69c53"):   # movw r3,#0x6d9c (UART installer prologue)
++            raise RuntimeError(f"[K8] DA2 DA1IO stub area mismatch @{s:#x}: {bytes(d[so:so + 4]).hex()} - run void")
++        # nobody may reference the inside of the overwritten region as a literal
++        for off in range(0, len(d) - 3, 4):
++            w = unpack("<I", d[off:off + 4])[0] & ~1
++            if s <= w < s + 38:
++                raise RuntimeError(f"[K8] DA2 DA1IO: literal @{0x40000000 + off:#x} points into the stub area - run void")
++        # push {r1-r5,lr}; r0=DA1 table; r1=DA2 table; 15 words; pop {r1-r5,pc}; literals at s+30/s+34
++        code = (asm("push {r1, r2, r3, r4, r5, lr}", s) + asm("ldr r0, [pc, #24]", s + 2) +
++                asm("ldr r1, [pc, #24]", s + 6) +
++                asm("ldmia r0!, {r2, r3, r4, r5}", s + 10) + asm("stmia r1!, {r2, r3, r4, r5}", s + 12) +
++                asm("ldmia r0!, {r2, r3, r4, r5}", s + 14) + asm("stmia r1!, {r2, r3, r4, r5}", s + 16) +
++                asm("ldmia r0!, {r2, r3, r4, r5}", s + 18) + asm("stmia r1!, {r2, r3, r4, r5}", s + 20) +
++                asm("ldmia r0, {r2, r3, r4}", s + 22) + asm("stmia r1, {r2, r3, r4}", s + 24) +
++                asm("pop {r1, r2, r3, r4, r5, pc}", s + 26))
++        if len(code) != 28:
++            raise RuntimeError(f"[K8] DA2 DA1IO stub code is {len(code)}B, expected 28 - run void")
++        code += b"\x00\x00" + pack("<II", self._K8_DA1_IO_TABLE, self._K8_DA2_IO_TABLE)
++        if len(code) != 38:
++            raise RuntimeError(f"[K8] DA2 DA1IO stub is {len(code)}B, expected 38 - run void")
++        d[so:so + 38] = code
++        for site, target in zip(self._K8_DA2_DA1IO_SITES, self._K8_DA2_DA1IO_TARGETS):
++            o = site - 0x40000000
++            orig = asm(f"bl {target:#x}", site)
++            if bytes(d[o:o + 4]) != orig:
++                raise RuntimeError(f"[K8] DA2 DA1IO site mismatch @{site:#x}: {bytes(d[o:o + 4]).hex()} != {orig.hex()} - run void")
++            d[o:o + 4] = asm(f"bl {s:#x}", site)
++        return bytes(d)
++
++    # ---------------------------------------------------------------- K8 DA2 DA1IO v2 (34th plug)
++    # Run 15 (fixed trace stubs, DA2's own USB driver): hello 0x5A arrives, host ACKs, then not even marker C1
++    # -> DA2 never returns from its recv_byte. v2 answers "is the ACK byte ever seen by a polling RX?" without
++    # another blind attempt:
++    #   * extended stub (dead bloader strings right behind the trace stubs) does the DA1 table copy, then sends a
++    #     register snapshot BEFORE the hello: [0x1120000E] [0x14] [0x12] [0x02] [0x04] [0x0A] [0x16], DA1 I/O
++    #     object ptr (4B), controller base [obj+0x34] (4B), marker 0xC0. Every byte 0x5A is sent as 0x5B.
++    #   * recv hook at 0x4000ab9a (replaces `ldr r3,[r4,#4]; blx r3`): polls [base+0x14] bit0 itself with a
++    #     bounded loop. Got -> sends 0x80, returns the byte. Timeout -> sends (status&0x3f)|0x40, 0x81, returns
++    #     0xEE (!= 0x5A, so DA2 prints its error string and STILL runs the chain -> C1.. markers + storage info).
++    _K8_DA2_DA1IO2_EXT = 0x4002C4FC   # dead bloader strings "----Download Bloader done----" etc.
++    _K8_DA2_RECV_SITE = 0x4000AB9A    # 6368 9847 = ldr r3,[r4,#4]; blx r3
++    _K8_DA1_OBJPTR = 0x21A8F8         # DA1 variable holding the I/O object pointer (see wrapper 0x206864)
++    _K8_USB_BASE = 0x11200000
++    _K8_RECV_POLLS = 5000000
++
++    def _k8_da2_da1io2(self, da2: bytes) -> bytes:
++        from keystone import Ks, KS_ARCH_ARM, KS_MODE_THUMB
++        ks = Ks(KS_ARCH_ARM, KS_MODE_THUMB)
++
++        def asm(src, addr):
++            enc, _ = ks.asm(src, addr)
++            return bytes(enc)
++
++        d = bytearray(da2)
++        E = self._K8_DA2_DA1IO2_EXT
++        eo = E - 0x40000000
++        T = self._K8_DA2_DA1IO_STUB
++        to = T - 0x40000000
++        N = self._K8_RECV_POLLS
++        main_src = f"""
++            push {{r0, r1, r2, r3, r4, r5, r6, lr}}
++            movw r0, #{self._K8_DA1_IO_TABLE & 0xffff:#x}
++            movt r0, #{self._K8_DA1_IO_TABLE >> 16:#x}
++            movw r1, #{self._K8_DA2_IO_TABLE & 0xffff:#x}
++            movt r1, #{self._K8_DA2_IO_TABLE >> 16:#x}
++            ldmia r0!, {{r2, r3, r4, r5}}
++            stmia r1!, {{r2, r3, r4, r5}}
++            ldmia r0!, {{r2, r3, r4, r5}}
++            stmia r1!, {{r2, r3, r4, r5}}
++            ldmia r0!, {{r2, r3, r4, r5}}
++            stmia r1!, {{r2, r3, r4, r5}}
++            ldm.w r0, {{r2, r3, r4}}
++            stm.w r1, {{r2, r3, r4}}
++            movw r4, #{self._K8_DA2_IO_TABLE & 0xffff:#x}
++            movt r4, #{self._K8_DA2_IO_TABLE >> 16:#x}
++            movw r5, #{self._K8_USB_BASE & 0xffff:#x}
++            movt r5, #{self._K8_USB_BASE >> 16:#x}
++            ldrb r0, [r5, #0x0e]
++            bl {{SEND}}
++            ldrb r0, [r5, #0x14]
++            bl {{SEND}}
++            ldrb r0, [r5, #0x12]
++            bl {{SEND}}
++            ldrb r0, [r5, #0x02]
++            bl {{SEND}}
++            ldrb r0, [r5, #0x04]
++            bl {{SEND}}
++            ldrb r0, [r5, #0x0a]
++            bl {{SEND}}
++            ldrb r0, [r5, #0x16]
++            bl {{SEND}}
++            movw r6, #{self._K8_DA1_OBJPTR & 0xffff:#x}
++            movt r6, #{self._K8_DA1_OBJPTR >> 16:#x}
++            ldr r0, [r6]
++            bl {{SENDW}}
++            ldr r0, [r6]
++            ldr r0, [r0, #0x34]
++            bl {{SENDW}}
++            movs r0, #0xc0
++            bl {{SEND}}
++            pop {{r0, r1, r2, r3, r4, r5, r6, pc}}
++        """
++        send_src = f"""
++            cmp r0, #0x5a
++            bne send_go
++            movs r0, #0x5b
++        send_go:
++            movw r3, #{self._K8_DA1_SENDBYTE & 0xffff:#x}
++            movt r3, #{self._K8_DA1_SENDBYTE >> 16:#x}
++            bx r3
++        """
++        sendw_src = """
++            push {r1, r2, lr}
++            movs r1, #4
++        sendw_loop:
++            uxtb r2, r0
++            push {r0}
++            mov r0, r2
++            bl {SEND}
++            pop {r0}
++            lsr r0, r0, #8
++            subs r1, #1
++            bne sendw_loop
++            pop {r1, r2, pc}
++        """
++        hook_src = f"""
++            push {{r1, r2, r3, r4, r5, lr}}
++            movw r3, #{self._K8_DA1_OBJPTR & 0xffff:#x}
++            movt r3, #{self._K8_DA1_OBJPTR >> 16:#x}
++            ldr r3, [r3]
++            ldr r3, [r3, #0x34]
++            movw r5, #{N & 0xffff:#x}
++            movt r5, #{N >> 16:#x}
++        hook_loop:
++            ldrb r0, [r3, #0x14]
++            lsls r0, r0, #0x1f
++            bmi hook_got
++            subs r5, #1
++            bne hook_loop
++            ldrb r0, [r3, #0x14]
++            ands r0, r0, #0x3f
++            adds r0, #0x40
++            bl {{SEND}}
++            movs r0, #0x81
++            bl {{SEND}}
++            movs r0, #0xee
++            pop {{r1, r2, r3, r4, r5, pc}}
++        hook_got:
++            ldrb r0, [r3]
++            push {{r0}}
++            movs r0, #0x80
++            bl {{SEND}}
++            pop {{r0}}
++            pop {{r1, r2, r3, r4, r5, pc}}
++        """
++        # pass 1: sizes (bl is always 4 bytes, so sizes do not depend on the targets)
++        m1 = asm(main_src.replace("{SEND}", hex(E)).replace("{SENDW}", hex(E)), E)
++        s1 = asm(send_src, E + len(m1))
++        w1 = asm(sendw_src.replace("{SEND}", hex(E)), E + len(m1) + len(s1))
++        h1 = asm(hook_src.replace("{SEND}", hex(E)), E + len(m1) + len(s1) + len(w1))
++        send = E + len(m1)
++        sendw = send + len(s1)
++        hook = sendw + len(w1)
++        main = asm(main_src.replace("{SEND}", hex(send)).replace("{SENDW}", hex(sendw)), E)
++        sendc = asm(send_src, send)
++        sendwc = asm(sendw_src.replace("{SEND}", hex(send)), sendw)
++        hookc = asm(hook_src.replace("{SEND}", hex(send)), hook)
++        if (len(main), len(sendc), len(sendwc), len(hookc)) != (len(m1), len(s1), len(w1), len(h1)):
++            raise RuntimeError("[K8] DA1IO v2: pass sizes differ - run void")
++        blob = main + sendc + sendwc + hookc
++        end = eo + len(blob)
++        if end > 0x4002CAD0 - 0x40000000:
++            raise RuntimeError(f"[K8] DA1IO v2 blob too long ({len(blob)}B) - run void")
++        if not all(c in (0, 0x0A) or 0x20 <= c <= 0x7E for c in d[eo:end]):
++            raise RuntimeError("[K8] DA1IO v2: extended area is not string rodata - run void")
++        for off in range(0, len(d) - 3, 4):
++            w = unpack("<I", d[off:off + 4])[0] & ~1
++            if E <= w < E + len(blob):
++                raise RuntimeError(f"[K8] DA1IO v2: literal @{0x40000000 + off:#x} points into the extended stub - run void")
++        d[eo:end] = blob
++        # trampoline in the 38-byte v1 stub area
++        if bytes(d[to:to + 4]) != bytes.fromhex("46f69c53"):
++            raise RuntimeError("[K8] DA1IO v2: stub area mismatch - run void")
++        for off in range(0, len(d) - 3, 4):
++            w = unpack("<I", d[off:off + 4])[0] & ~1
++            if T <= w < T + 38:
++                raise RuntimeError(f"[K8] DA1IO v2: literal @{0x40000000 + off:#x} points into the stub area - run void")
++        tramp = asm("ldr r3, [pc, #0]", T) + asm("bx r3", T + 2) + pack("<I", E | 1)   # |1: bx must land in Thumb state
++        if len(tramp) != 8:
++            raise RuntimeError("[K8] DA1IO v2: trampoline size - run void")
++        d[to:to + 38] = tramp + b"\x00" * 30
++        for site, target in zip(self._K8_DA2_DA1IO_SITES, self._K8_DA2_DA1IO_TARGETS):
++            o = site - 0x40000000
++            orig = asm(f"bl {target:#x}", site)
++            if bytes(d[o:o + 4]) != orig:
++                raise RuntimeError(f"[K8] DA1IO v2 site mismatch @{site:#x} - run void")
++            d[o:o + 4] = asm(f"bl {T:#x}", site)
++        o = self._K8_DA2_RECV_SITE - 0x40000000
++        if bytes(d[o:o + 4]) != bytes.fromhex("63689847"):
++            raise RuntimeError(f"[K8] DA1IO v2 recv site mismatch: {bytes(d[o:o + 4]).hex()} - run void")
++        d[o:o + 4] = asm(f"bl {hook:#x}", self._K8_DA2_RECV_SITE)
++        self.info(f"[K8] DA1IO v2: ext @{E:#x} ({len(blob)}B: main {len(main)}, send @{send:#x}, sendw @{sendw:#x}, "
++                  f"recv hook @{hook:#x}, polls {N})")
++        return bytes(d)
++
++    def _k8_da2_hellobyte(self, da2: bytes) -> bytes:
++        # K8 (35th plug): runs 15/16/17 all send the 0x5A hello yet emit none of the markers the patched
++        # stubs were supposed to send BEFORE it. If the hello byte changes to K8_DA2_HELLO, the main path
++        # 0x4000ab96 really executes (and the stubs' send is what's broken); if it stays 0x5A, the real
++        # hello comes from a different code path and 0x4000aa40 main is never reached.
++        v = int(os.environ.get("K8_DA2_HELLO"), 0) & 0xff
++        d = bytearray(da2)
++        site = 0x4000AB96
++        o = site - 0x40000000
++        if bytes(d[o:o + 2]) != b"\x5a\x20":
++            raise RuntimeError(f"[K8] DA2 hello site mismatch @{site:#x}: {bytes(d[o:o + 2]).hex()} - run void")
++        d[o:o + 2] = bytes([v, 0x20])  # movs r0, #v
++        self.info(f"[K8] DA2 hello byte patched @{site:#x}: 0x5a -> {v:#04x}")
++        return bytes(d)
++
++    def _k8_da2_helloscan(self, da2: bytes) -> bytes:
++        # K8 (37th plug): 0x4000ab96 (the "main" hello) provably does NOT execute (hello stayed 0x5A
++        # after patching it to 0x5C), so the real first 0x5A comes from another `movs r0,#0x5a; blx r3`
++        # site. Tag EVERY such send site with a unique byte 0x40..; the host then logs which byte arrives
++        # first, which identifies the real hello site in a single plug.
++        from struct import unpack
++        d = bytearray(da2)
++        sites = []
++        blx = {0x4798, 0x47a0, 0x4728, 0x47b0, 0x4780, 0x4788, 0x4790, 0x47b8}
++        for i in range(0, 0x36520 - 1, 2):
++            if d[i] == 0x5A and d[i + 1] == 0x20:
++                for j in range(i + 2, min(i + 16, 0x36520 - 1), 2):
++                    hw = unpack("<H", d[j:j + 2])[0]
++                    if hw in blx:
++                        sites.append(0x40000000 + i)
++                        break
++                    if (hw & 0xF800) == 0xF000:
++                        hw2 = unpack("<H", d[j + 2:j + 4])[0] if j + 4 <= len(d) else 0
++                        if (hw2 & 0xD000) == 0xD000:
++                            sites.append(0x40000000 + i)
++                            break
++        byte = 0x40
++        for addr in sites:
++            if byte == 0x5A:
++                byte += 1
++            o = addr - 0x40000000
++            d[o:o + 2] = bytes([byte, 0x20])
++            self.info(f"[K8] helloscan {addr:#x} -> hello byte {byte:#04x}")
++            byte += 1
++        return bytes(d)
++
++    _K8_MAINTRACE_SITES = (0x4000AB72, 0x4000AB78, 0x4000AB7C, 0x4000AB8C, 0x4000AB90)
++    _K8_MAINTRACE_TARGETS = (0x4000C408, 0x4000C0D0, 0x40009BB0, 0x4000C23C, 0x40009C80)
++    _K8_MAINTRACE_BASE = 0x4002C5EC   # dead bloader strings, after the DA1IO v2 area (0x4002c4fc..0x4002c5ec)
++    _K8_DA1_TABLE = 0x2181A0          # DA1's I/O function table (still in SRAM while DA2 runs)
++    _K8_DA1_SENDBYTE_T = 0x206865     # (historical) raw MUSB wrapper - NOT the active sender on the K8.
++                                       # Run 31: [table+0x10] starts with 0xB5 (push) = 0x209D75, the
++                                       # dispatcher-based sender DA1 actually uses ('bl 0x20D410', fd 7).
++                                       # Every stub that called 0x206865/0x20661C directly HUNG at its first
++                                       # byte (runs 23-30: no E0/E1../trace marker ever arrived). Rule: DA2
++                                       # code sends through [0x2181A0 + 0x10] only.
++    _K8_DA2_PROBE = 0x4002C6B4        # ARM 'bx lr' in the maintrace blob (DA1 JMPSTUB literal must match)
++
++    def _k8_da2_maintrace(self, da2: bytes) -> bytes:
++        # K8 (run 23): main's path is unknown; tag the DA2 entry stub (E0, ARM) and each init call before
++        # the hello (E1..E5, Thumb) with a marker sent through DA1's ACTIVE send function ([0x2181a0+0x10],
++        # still in SRAM, controller still in DA1 state at that time). The host sees how far DA2 gets.
++        # v4 (run 31): the sender is fetched from DA1's table into r4 (callee-saved, survives the call);
++        # E0 goes out while SP is still DA1's SRAM stack, then SP moves to DRAM and E8/E9 prove the
++        # DRAM stack top / param block are writable through a sender that itself pushes on that stack.
++        from keystone import Ks, KS_ARCH_ARM, KS_MODE_THUMB, KS_MODE_ARM
++        kt = Ks(KS_ARCH_ARM, KS_MODE_THUMB)
++        ka = Ks(KS_ARCH_ARM, KS_MODE_ARM)
++
++        def asm(ks, src, addr):
++            enc, _ = ks.asm(src, addr)
++            return bytes(enc)
++
++        d = bytearray(da2)
++        B = self._K8_MAINTRACE_BASE
++        T = self._K8_DA1_TABLE
++        bo = B - 0x40000000
++        # v5 (run 34): the entry stub's "mov sp,r1" (SP := 0x401FFFF0, DRAM) is NOPed so E0 is sent on
++        # DA1's SRAM stack (proven to work); E0 then moves SP to DRAM itself, touches the stack top
++        # and sends E8 from there. E0 without E8 = the DRAM stack kills the sender's push.
++        e0 = asm(ka, f"""
++            movw r3, #{T & 0xFFFF:#x}
++            movt r3, #{T >> 16:#x}
++            ldr r4, [r3, #0x10]
++            mov r0, #0xe0
++            blx r4
++            mov r1, #0x40000000
++            add r1, r1, #0x200000
++            sub r1, r1, #0x10
++            mov sp, r1
++            ldr r2, [r1]
++            str r2, [r1]
++            mov r0, #0xe8
++            blx r4
++            mov r1, #0x40000000
++            add r1, r1, #0x100000
++            ldr r2, [r1]
++            str r2, [r1]
++            mov r0, #0xe9
++            blx r4
++            blx 0x4000aa40
++        """, B)
++        if len(e0) != 80:
++            raise RuntimeError(f"[K8] maintrace E0 stub is {len(e0)}B, expected 80 - run void")
++        blob = bytearray(e0)
++        STUB = 24                                 # push; movw; movt; ldr; movs; blx; pop.w; b.w
++        # E1..E5: push args; r0=marker; send via [table+0x10]; pop args; b.w original target
++        stubs = []
++        for n, (site, target) in enumerate(zip(self._K8_MAINTRACE_SITES, self._K8_MAINTRACE_TARGETS)):
++            sa = B + len(blob)
++            code = asm(kt, f"""
++                push {{r0, r1, r2, r3, lr}}
++                movw r3, #{T & 0xFFFF:#x}
++                movt r3, #{T >> 16:#x}
++                ldr r3, [r3, #0x10]
++                movs r0, #{0xE1 + n:#x}
++                blx r3
++                pop.w {{r0, r1, r2, r3, lr}}
++                b.w {target:#x}
++            """, sa)
++            if len(code) != STUB:
++                raise RuntimeError(f"[K8] maintrace stub {n} is {len(code)}B, expected {STUB} - run void")
++            stubs.append(code)
++            blob += code
++        # run 28: ARM 'bx lr' probe right after E5's stub. DA1's JMPSTUB calls it right before
++        # 'blx r7' (E7 marker) - its address is hard-coded in the DA1 stub's literal.
++        _probe = B + len(blob)
++        if _probe != self._K8_DA2_PROBE:
++            raise RuntimeError(f"[K8] maintrace probe @{_probe:#x} != {self._K8_DA2_PROBE:#x} (DA1 JMPSTUB literal) - run void")
++        blob += asm(ka, f"""
++            movw r1, #0xbf8
++            movt r1, #0x20
++            movw r2, #0x600d
++            movt r2, #0x600d
++            str r2, [r1]
++            bx lr
++        """, _probe)
++        if len(blob) != 80 + 5 * STUB + 24:
++            raise RuntimeError(f"[K8] maintrace probe blob is {len(blob)}B - run void")
++        end = bo + len(blob)
++        if end > 0x4002CAD0 - 0x40000000:
++            raise RuntimeError(f"[K8] maintrace blob too long ({len(blob)}B) - run void")
++        if not all(c in (0, 0x0A) or 0x20 <= c <= 0x7E for c in d[bo:end]):
++            raise RuntimeError("[K8] maintrace area is not string rodata - run void")
++        d[bo:end] = blob
++        # entry stub redirect: 0x40000010 "blx 0x4000aa40" (ARM) -> "blx E0"
++        o = 0x10
++        orig = asm(ka, "blx 0x4000aa40", 0x40000010)
++        if bytes(d[o:o + 4]) != orig:
++            raise RuntimeError(f"[K8] maintrace entry mismatch: {bytes(d[o:o + 4]).hex()} != {orig.hex()} - run void")
++        # v6 (run 37): 'bl' (ARM->ARM), NOT 'blx'. BLX-immediate switches to Thumb, and E0 is ARM code -
++        # since run 27 the CPU decoded E0's ARM words as Thumb garbage (hence never an E0 although the
++        # 'bx lr' probe at 0x4002c6b4, called with blx r0 from Thumb, proved DRAM is executable).
++        d[o:o + 4] = asm(ka, f"bl {B:#x}", 0x40000010)
++        # v5: entry "mov sp,r1" -> nop (SP stays in DA1's SRAM until E0 has been sent)
++        o = 0x0C
++        orig = asm(ka, "mov sp, r1", 0x4000000C)
++        if bytes(d[o:o + 4]) != orig:
++            raise RuntimeError(f"[K8] maintrace entry SP mismatch: {bytes(d[o:o + 4]).hex()} != {orig.hex()} - run void")
++        d[o:o + 4] = asm(ka, "nop", 0x4000000C)
++        for n, (site, target) in enumerate(zip(self._K8_MAINTRACE_SITES, self._K8_MAINTRACE_TARGETS)):
++            o = site - 0x40000000
++            sa = B + len(e0) + n * STUB
++            orig = asm(kt, f"bl {target:#x}", site)
++            if bytes(d[o:o + 4]) != orig:
++                raise RuntimeError(f"[K8] maintrace site mismatch @{site:#x}: {bytes(d[o:o + 4]).hex()} != {orig.hex()} - run void")
++            d[o:o + 4] = asm(kt, f"bl {sa:#x}", site)
++        self.info(f"[K8] maintrace v5: E0 @{B:#x} (entry, sent on DA1's SRAM stack; entry 'mov sp' NOPed), E8 DRAM "
++                  f"stack top, E9 param block, E1..E5 Thumb stubs (24B), all via DA1 table [0x{self._K8_DA1_TABLE:x}+0x10]; "
++                  f"'bx lr' probe @{_probe:#x}")
++        return bytes(d)
++
++    def _k8_read_bounded(self, n, timeout_s, tag):
++        """K8: read exactly n bytes with a time limit (usbread() blocks forever when DA2 is
++        silent). Bytes beyond n are kept in the port's rxleft for the following usbread()."""
++        port = self.mtk.port.cdc
++        buf = bytearray()
++        if getattr(port, "rxleft", None):
++            take = bytes(port.rxleft[:n])
++            del port.rxleft[:len(take)]
++            buf.extend(take)
++        ep = getattr(port, "EP_IN", None)
++        t0 = time.time()
++        while len(buf) < n and time.time() - t0 < timeout_s:
++            try:
++                dt = bytes(ep.read(64, 300)) if ep is not None else bytes(port.read(64, 0.2))
++            except Exception as e:  # noqa
++                es = str(getattr(e, "strerror", None) or e).lower()
++                if "timed out" not in es and "timeout" not in es:
++                    self.info(f"[K8] {tag}: +{time.time() - t0:.2f}s read error {e!r}")
++                    break
++                continue
++            if dt:
++                buf.extend(dt)
++                self.info(f"[K8] {tag}: +{time.time() - t0:.2f}s got {dt.hex()}")
++        if len(buf) > n and getattr(port, "rxleft", None) is not None:
++            port.rxleft.extend(bytes(buf[n:]))
++        return bytes(buf[:n])
++
++    def _k8_trace_read(self, seconds):
++        """Bounded read of whatever DA2 sends after the jump, plus USB presence transitions.
++        Returns (all bytes, remainder after the leading 0xC1..0xCA markers); the remainder is
++        pushed back into the port's rxleft so read_flash_info() sees the storage info intact."""
++        import usb.core as usbcore
++        t0 = time.time()
++        last = None
++        buf = bytearray()
++        port = self.mtk.port.cdc  # UsbClass (EP_IN / rxleft); mtk.port itself is the Port wrapper
++        if getattr(port, "rxleft", None):
++            buf.extend(port.rxleft)
++            del port.rxleft[:]
++            self.info(f"[K8] DA2 trace: {len(buf)} leftover bytes from the port: {bytes(buf).hex()}")
++        ep = getattr(port, "EP_IN", None)  # UsbClass has EP_IN; SerialClass (--serialport COMx) has not
++        if ep is None:
++            self.info(f"[K8] DA2 trace: serial transport ({type(port).__name__}), reading via port.read(64, 0.2)")
++        while time.time() - t0 < seconds:
++            try:
++                if ep is not None:
++                    dt = ep.read(64, 200)
++                else:
++                    dt = bytes(port.read(64, 0.2))
++                if len(dt):
++                    buf.extend(dt)
++                    self.info(f"[K8] DA2 trace +{time.time() - t0:5.2f}s: got {bytes(dt).hex()}")
++            except Exception as e:  # noqa
++                es = str(getattr(e, "strerror", None) or e).lower()
++                if "timed out" not in es and "timeout" not in es:
++                    self.info(f"[K8] DA2 trace +{time.time() - t0:5.2f}s: read error {e!r}")
++            pres = None  # serial transport: no reliable presence probe (comports() may block)
++            if ep is not None:
++                try:
++                    pres = usbcore.find(idVendor=0x0E8D) is not None
++                except Exception as e:  # noqa
++                    pres = None
++            if pres != last:
++                self.info(f"[K8] DA2 trace +{time.time() - t0:5.2f}s: device {'present' if pres else 'GONE' if pres is False else 'unknown'}")
++                last = pres
++        rest = bytes(buf)
++        k = 0
++        while k < len(rest) and not (0xC1 <= rest[k] <= 0xCA):   # skip pre-hello diagnostics (0x40..0xC0) and post-recv notes
++            k += 1
++        while k < len(rest) and 0xC1 <= rest[k] <= 0xCA:
++            k += 1
++        rest = rest[k:]
++        self.info(f"[K8] DA2 trace done: {len(buf)} bytes total {bytes(buf).hex()}; after markers {len(rest)} bytes "
++                  f"{rest[:64].hex()}{'...' if len(rest) > 64 else ''}")
++        return bytes(buf), rest
++
+     class ShutDownModes:
+         NORMAL = 0
+         HOME_SCREEN = 1
+@@ -906,20 +1834,213 @@ class DALegacy(metaclass=LogBase):
+         self.finish(bootmode)  # DISCONNECT_USB_AND_RELEASE_POWERKEY
+         self.mtk.port.close(reset=True)
+ 
++    def _poll_byte(self, timeout_s, tag):
++        # DA1 (legacy 0x6735) does a full-DRAM scan (~1s at 26MHz) between the
++        # stage-2 header and the first ACK; a single 20ms usbread(1) gives up too early.
++        t0 = time.time()
++        while True:
++            b = self.usbread(1)
++            if b:
++                dt = time.time() - t0
++                if dt > 0.05:
++                    self.info(f"[K8] {tag}: {b.hex()} after {dt:.3f}s")
++                return b
++            if time.time() - t0 >= timeout_s:
++                self.error(f"[K8] {tag}: no byte within {timeout_s}s")
++                return b""
++
++    def _poll_ack_tolerant(self, timeout_s, tag, anywhere=False, want=None, state=None, consumed0=None):
++        if state is not None:
++            # reuse the packet reader thread (no gap, no second pending IN); only look at new bytes
++            # (consumed0: entry index the previous poll stopped at, so nothing landed in between is skipped)
++            return self._poll_state(state=state, timeout_s=timeout_s, tag=tag, anywhere=anywhere, want=want,
++                                    consumed0=(len(state["rx"]) if consumed0 is None else consumed0))
++        # K8_DA1_RXFIX=1 / K8_DA1_WDOG=1: DA1 may send status bytes (USB status register)
++        # while it waits for RX, so the stream can carry extra bytes before the real 0x5A
++        # ACK. Read in a daemon thread so a ReadFile that never returns (usbser error 121
++        # after the device goes silent) cannot block us; log the stream with timestamps
++        # relative to the poll start so we can see whether it stops when we write.
++        import threading
++        t0 = time.time()
++        rx = []
++        stop = threading.Event()
++
++        def reader():
++            while not stop.is_set():
++                try:
++                    b = self.usbread(1)
++                except Exception as e:
++                    rx.append((time.time() - t0, None, repr(e)))
++                    return
++                if b:
++                    rx.append((time.time() - t0, b, None))
++
++        th = threading.Thread(target=reader, daemon=True)
++        th.start()
++        # anywhere: the 0x5A is DA2's hello (K8 DA2 trace) and DA2 keeps sending markers right
++        # after it, so "ACK is the last byte of the batch" would never be true.
++        return self._poll_state(state=dict(t0=t0, rx=rx, stop=stop, th=th), timeout_s=timeout_s, tag=tag,
++                                anywhere=anywhere, want=want)
++
++    def _k8_start_reader(self):
++        # Start the daemon reader BEFORE writing (markers sent by DA1 right after the EMI
++        # reply are captured with timestamps, and a pending IN keeps the bus active).
++        import threading
++        state = dict(t0=time.time(), rx=[], stop=threading.Event(), th=None)
++
++        def reader():
++            # libusb: read the raw IN endpoint with a long timeout (10 s) so the URB is not
++            # cancelled every second while DA1 works (K8_READ_TIMEOUT, default 3000 ms).
++            ep = None
++            try:
++                ep = getattr(self.mtk.port.cdc, "EP_IN", None)
++            except Exception:
++                ep = None
++            if ep is not None and os.environ.get("K8_RAW_READER", "1") != "0":
++                try:
++                    _to = int(os.environ.get("K8_READ_TIMEOUT", "3000"))
++                    self.info("[K8] reader: raw EP_IN.read(64) with %d ms timeout" % _to)
++                    while not state["stop"].is_set():
++                        try:
++                            b = bytes(ep.read(64, _to))
++                        except Exception as e:
++                            if "timed out" in str(e.strerror if hasattr(e, "strerror") else e):
++                                continue
++                            state["rx"].append((time.time() - state["t0"], None, repr(e)))
++                            return
++                        if b:
++                            state["rx"].append((time.time() - state["t0"], b, None))
++                    return
++                except Exception as e:
++                    self.info(f"[K8] reader: raw read unavailable ({repr(e)}), falling back")
++            while not state["stop"].is_set():
++                try:
++                    b = self.usbread(1)
++                except Exception as e:
++                    state["rx"].append((time.time() - state["t0"], None, repr(e)))
++                    return
++                if b:
++                    state["rx"].append((time.time() - state["t0"], b, None))
++
++        state["th"] = threading.Thread(target=reader, daemon=True)
++        state["th"].start()
++        return state
++
++    def _poll_state(self, state, timeout_s, tag, keep=False, anywhere=False, want=None, consumed0=0):
++        want = self.Rsp.ACK if want is None else want
++        t0, rx, stop, th = time.time(), state["rx"], state["stop"], state["th"]
++        seen = b""
++        consumed = consumed0
++        last_report = t0
++        last_rx_time = t0
++        blocked_note = False
++        result = b""
++        while time.time() - t0 < timeout_s:
++            time.sleep(0.05)
++            fresh = rx[consumed:]
++            consumed = len(rx)
++            hit = False
++            for ts, b, err in fresh:
++                if err is not None:
++                    self.error(f"[K8] {tag}: +{ts:.2f}s read failed: {err}")
++                else:
++                    seen += b
++                    last_rx_time = time.time()
++                    if anywhere:
++                        self.info(f"[K8] {tag}: +{time.time() - t0:.2f}s got {b.hex()}")
++                    if anywhere and b == want and not hit:
++                        hit = True
++                        result = want
++            if fresh and (hit or seen[-1:] == want):
++                if not result:
++                    result = want
++                pre = seen[:seen.find(want)] if want in seen else seen[:-1]
++                post = seen[seen.find(want) + 1:] if want in seen else b""
++                self.info(f"[K8] {tag}: ACK at +{time.time() - t0:.2f}s, {len(pre)} bytes before it: "
++                          f"{pre[:64].hex()}{'...' if len(pre) > 64 else ''}"
++                          + (f", {len(post)} bytes after it: {post[:96].hex()}" if post else ""))
++                # K8 (run 30): bytes that land right behind the ACK (entry index >= this) must stay
++                # visible to the next poll - it must not snap consumed0 = len(rx) after they arrived.
++                state["consumed_after"] = consumed
++                break
++            now = time.time()
++            if consumed and now - last_report >= 1.0:
++                last_report = now
++                self.info(f"[K8] {tag}: +{now - t0:.1f}s total {len(seen)} bytes, tail {seen[-24:].hex()}")
++            if not fresh and now - last_rx_time > 3.0 and th.is_alive() and not blocked_note:
++                blocked_note = True
++                self.error(f"[K8] {tag}: +{now - t0:.1f}s no data for 3s, ReadFile not returning (device silent?)")
++        if not keep:
++            stop.set()
++            try:
++                th.join(4.0)
++            except Exception:
++                pass
++        if not result:
++            self.error(f"[K8] {tag}: no ACK within {timeout_s}s (got {len(seen)} bytes: {seen[:96].hex() or 'nothing'})")
++        return result
++
+     def brom_send(self, dasetup, dadata, stage, packetsize=0x1000):
+         # offset = dasetup.da_loader.region[stage].m_buf
+         size = dasetup.da_loader.region[stage].m_len
+         address = dasetup.da_loader.region[stage].m_start_addr
+         pg = progress(total=size, prefix=f"Stage {stage}:", guiprogress=self.mtk.config.guiprogress)
+-        self.usbwrite(pack(">I", address))
+-        self.usbwrite(pack(">I", size))
+-        self.usbwrite(pack(">I", packetsize))
+-        buffer = self.usbread(1)
++        self.info(f"[K8] stage{stage} addr={hex(address)} size={hex(size)} pkt={hex(packetsize)} dadata={len(dadata)}")
++        # K8: DA1's recv_word reads ONE 4-byte word per USB transfer. Three back-to-back
++        # 4-byte WriteFile calls may be coalesced by usbser into a single 12-byte bulk OUT
++        # packet, which makes the 2nd/3rd recv_word wait forever. Space the writes out.
++        _gap = float(os.environ.get("K8_HDR_GAP", "0.2")) if self.config.hwcode == 0x335 else 0
++        _tolerant = (os.environ.get("K8_DA1_RXFIX") == "1" or os.environ.get("K8_DA1_WDOG") == "1"
++                     or os.environ.get("K8_DA1_RXTOL") == "1" or os.environ.get("K8_DA1_TRACE") == "1"
++                     or os.environ.get("K8_DA1_TRACE2") == "1" or os.environ.get("K8_DA1_STAT") == "1")
++        _t0 = time.time()
++        _state = None
++        if _tolerant:
++            _state = self._k8_start_reader()
++            _pre = float(os.environ.get("K8_PRE_HDR_WAIT", "0")) if self.config.hwcode == 0x335 else 0
++            if _pre > 0:
++                time.sleep(_pre)
++                pre = b"".join(b for _, b, _ in _state["rx"] if b)
++                self.info(f"[K8]  pre-header {_pre:.1f}s: {len(pre)} bytes: {pre[:32].hex() or 'nothing'}")
++        if self.config.hwcode == 0x335 and os.environ.get("K8_HDR_ONEPKT") == "1":
++            self.usbwrite(pack(">III", address, size, packetsize))
++            self.info(f"[K8]  sent addr+size+pkt as ONE 12-byte write (+{time.time() - _t0:.2f}s)")
++        else:
++            self.usbwrite(pack(">I", address))
++            self.info(f"[K8]  sent addr (+{time.time() - _t0:.2f}s)")
++            if _gap: time.sleep(_gap)
++            self.usbwrite(pack(">I", size))
++            self.info(f"[K8]  sent size (+{time.time() - _t0:.2f}s)")
++            if _gap: time.sleep(_gap)
++            self.usbwrite(pack(">I", packetsize))
++        self.info(f"[K8]  sent pkt (+{time.time() - _t0:.2f}s), waiting ACK (up to 30s)")
++        if _tolerant:
++            # keep=True: the reader thread must stay alive for the whole upload (run 25 finding: it was
++            # stopped here, so every later "ACK at +0.05s" was the stale header ACK and the upload ran blind)
++            buffer = (self._poll_state(_state, 30.0, "stage2 hdr ack", keep=True) if _state is not None
++                      else self._poll_ack_tolerant(30.0, "stage2 hdr ack"))
++        else:
++            buffer = self._poll_byte(30.0, "stage2 hdr ack")
++        self.info(f"[K8]  first ACK = {buffer.hex() if buffer else '(empty)'}")
+         if buffer == self.Rsp.ACK:
++            _tailwant = (bytes([0x5B]) if (self.config.hwcode == 0x335 and os.environ.get("K8_DA1_TAILACK") == "1")
++                         else self.Rsp.ACK)
+             for pos in range(0, size, packetsize):
++                if pos % 0x8000 == 0: self.info(f"[K8]  sending @{hex(pos)}")
++                _c0 = len(_state["rx"]) if (_tolerant and _state is not None) else 0
++                _tw = time.time()
+                 self.usbwrite(dadata[pos:pos + packetsize])
+-                buffer = self.usbread(1)
+-                if buffer != self.Rsp.ACK:
++                # K8: while the raw reader thread owns EP_IN, every read must go through it
++                # (two threads reading the same endpoint race for the ACK bytes). Only bytes that
++                # arrive AFTER this packet was written count as its ACK (consumed0).
++                # K8_DA1_TAILACK=1: the LAST packet is acknowledged with 0x5B (DA1 patch 0x200f8c).
++                _last = pos + packetsize >= size
++                _w = _tailwant if _last else self.Rsp.ACK
++                buffer = (self._poll_state(_state, 5.0, f"pkt @{hex(pos)} ack", keep=True, want=_w, consumed0=_c0)
++                          if (_tolerant and _state is not None) else self._poll_byte(5.0, f"pkt @{hex(pos)} ack"))
++                if _tolerant and _state is not None:
++                    self.info(f"[K8] pkt @{hex(pos)}: write {time.time() - _tw:.2f}s, stream total {len(_state['rx'])} entries")
++                if buffer != _w:
+                     self.error(
+                         f"Error on sending brom stage {stage} addr {hex(address + pos)}: " +
+                         f"{hexlify(buffer).decode('utf-8')}")
+@@ -928,11 +2049,43 @@ class DALegacy(metaclass=LogBase):
+                 else:
+                     pg.update(len(dadata[pos:pos + packetsize]))
+             pg.done()
+-            time.sleep(0.5)
+-            self.usbwrite(self.Rsp.ACK)
++            # K8 (run 25): keep the reader thread alive into the final poll. Stopping it here left the
++            # old thread's pending IN transfer queued; it swallowed the FIRST byte DA2 sent (the old
++            # state is never logged) and the new thread only saw what came after.
++            _keep_state = _state if (_tolerant and _state is not None and self.config.hwcode == 0x335) else None
++            if _state is not None and _keep_state is None:
++                _state["stop"].set()
++                try:
++                    _state["th"].join(3.0)
++                except Exception:
++                    pass
++            # K8 (run 9 finding): DA2's recv_byte (0x4001a81d) waits FOREVER on its software ring
++            # buffer for the host ACK, and DA2 re-initialises USB before its 0x5A. mtkclient writes the
++            # ACK 0.5s after the last packet ACK, i.e. ~50ms BEFORE DA2 is ready (SHA1 of 222KB +
++            # init take ~0.55s) -> the byte is lost and DA2 hangs until the watchdog resets it.
++            # K8_LATE_ACK=1: request-response instead - wait for DA2's 0x5A, THEN answer 0x5A.
++            _late = (self.config.hwcode == 0x335 and os.environ.get("K8_LATE_ACK") == "1")
++            if _late:
++                self.info("[K8]  K8_LATE_ACK=1: not sending the final ACK before DA2's hello")
++            else:
++                time.sleep(0.5)
++                self.usbwrite(self.Rsp.ACK)
+             self.info("Waiting for response ...")
+-            buffer = self.usbread(1)
+-            if buffer == self.Rsp.ACK:
++            _want = self.Rsp.ACK
++            if self.config.hwcode == 0x335 and os.environ.get("K8_DA2_HELLO"):
++                _want = bytes([int(os.environ.get("K8_DA2_HELLO"), 0) & 0xff])
++            if _tolerant:
++                # start right behind the tail ACK entry (run 30: E5 landed before len(rx) was snapped)
++                buffer = self._poll_ack_tolerant(10.0, "final ack", anywhere=(self.config.hwcode == 0x335), want=_want,
++                                                 state=_keep_state, consumed0=_keep_state.get("consumed_after")
++                                                 if _keep_state is not None else None)
++            else:
++                buffer = self._poll_byte(10.0, "final ack")
++            if buffer == _want:
++                if _late:
++                    time.sleep(0.05)
++                    self.usbwrite(self.Rsp.ACK)
++                    self.info(f"[K8]  answered DA2 hello with ACK (+{time.time() - _t0:.2f}s)")
+                 self.info(f"Successfully uploaded stage {stage}")
+                 self.config.set_gui_status(self.config.tr(f"Successfully uploaded stage {stage}"))
+                 return True
+diff --git a/mtkclient/Library/DA/mtk_da_handler.py b/mtkclient/Library/DA/mtk_da_handler.py
+index a7ef654..612a9fc 100644
+--- a/mtkclient/Library/DA/mtk_da_handler.py
++++ b/mtkclient/Library/DA/mtk_da_handler.py
+@@ -132,6 +132,10 @@ class DaHandler(metaclass=LogBase):
+                 mtk.daloader.reinit()
+                 mtk.reinited = True
+                 return mtk
++            # No saved .state: the device may be sitting in preloader/BROM with no
++            # prior session. Run the full init path (which crashes preloader into
++            # BROM and reads target config) instead of skipping it.
++            mtk.preloader.init(directory=directory)
+         if mtk.config.target_config is None:
+             self.warning("Target config is still unset after the initial connection attempt; retrying preloader initialization.")
+             try:
+diff --git a/mtkclient/Library/Exploit/kamakiri.py b/mtkclient/Library/Exploit/kamakiri.py
+index 4f8d75f..1011396 100644
+--- a/mtkclient/Library/Exploit/kamakiri.py
++++ b/mtkclient/Library/Exploit/kamakiri.py
+@@ -4,6 +4,7 @@
+ import logging
+ import time
+ import os
++import sys
+ from binascii import hexlify
+ from struct import pack, unpack
+ 
+@@ -18,6 +19,24 @@ class Kamakiri(Exploitation, metaclass=LogBase):
+     def __init__(self, mtk, loglevel=logging.INFO):
+         super().__init__(mtk, loglevel)
+ 
++    def _usbdk_backend(self):
++        """libusb1 + USE_USBDK option: sees BROM ports owned by another driver."""
++        if sys.platform != "win32":
++            return None
++        try:
++            from ctypes import c_void_p, c_int
++            from struct import calcsize
++            base = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++            dll = os.path.join(base, "Windows", "libusb-1.0.dll" if calcsize("P") * 8 == 64 else "libusb32-1.0.dll")
++            be = usb.backend.libusb1.get_backend(find_library=lambda x: dll)
++            if be is None:
++                return None
++            be.lib.libusb_set_option.argtypes = [c_void_p, c_int]
++            be.lib.libusb_set_option(be.ctx, 1)  # USE_USBDK
++            return be
++        except Exception:
++            return None
++
+     def exploit(self, payload, payloadaddr):
+         addr = self.mtk.config.chipconfig.watchdog + 0x50
+         self.mtk.preloader.write32(addr, [revdword(payloadaddr)])
+@@ -32,8 +51,19 @@ class Kamakiri(Exploitation, metaclass=LogBase):
+         self.mtk.port.usbread(2)
+         self.mtk.port.usbread(2)
+ 
++        # Find the BROM port with the port's own backend (UsbDk on Windows), or a
++        # fresh UsbDk backend in serial mode (the COM port driver hides the device
++        # from plain libusb, so Kamakiri's control transfer needs UsbDk to see it).
++        backend = getattr(self.mtk.port.cdc, "backend", None)
+         # noinspection PyProtectedMember
+-        udev = usb.core.find(idVendor=0x0E8D, idProduct=0x3)
++        udev = usb.core.find(idVendor=0x0E8D, idProduct=0x3, backend=backend)
++        if udev is None and sys.platform == "win32":
++            backend = self._usbdk_backend()
++            # noinspection PyProtectedMember
++            udev = usb.core.find(idVendor=0x0E8D, idProduct=0x3, backend=backend)
++        if udev is None:
++            # noinspection PyProtectedMember
++            udev = usb.core.find(idVendor=0x0E8D, idProduct=0x3)
+         try:
+             # noinspection PyProtectedMember
+             udev._ctx.managed_claim_interface = lambda *args, **kwargs: None
+@@ -160,6 +190,19 @@ class Kamakiri(Exploitation, metaclass=LogBase):
+         self.info("Kamakiri Run")
+         if addr is None:
+             addr = self.chipconfig.brom_payload_addr
++        # Devices with SBC/SLA/DAA all disabled (unlocked BROM) accept the payload
++        # straight through the insecure DA path over the port (works on serial
++        # too, no libusb control transfer needed). Only fall back to the real
++        # Kamakiri exploit when that is refused.
++        tc = self.mtk.config.target_config or {}
++        hassec = tc.get("sla") or tc.get("daa") or tc.get("sbc")
++        if not hassec and self.da_payload(payload, addr, forcekamakiri=False):
++            if dontack:
++                return ack
++            result = self.usbread(4)
++            if result == pack(">I", ack):
++                return ack
++            self.info("Error, payload answered instead: " + hexlify(result).decode('utf-8'))
+         if self.da_payload(payload, addr, True):
+             if dontack:
+                 return ack
+diff --git a/mtkclient/Library/Port.py b/mtkclient/Library/Port.py
+index 2c194b0..a6c35b5 100644
+--- a/mtkclient/Library/Port.py
++++ b/mtkclient/Library/Port.py
+@@ -179,6 +179,7 @@ class Port(metaclass=LogBase):
+                     return True
+ 
+             except Exception as e:  # Includes USBError, timeout, pipe error
++                self.info(f"Handshake attempt {attempt + 1}/5 (pid {self.cdc.pid:#06x}) failed: {e}")  # K8 diagnostics
+                 self.debug(f"Handshake attempt {attempt + 1} failed: {e}")
+                 time.sleep(0.01)  # Short backoff
+ 
+diff --git a/mtkclient/Library/mtk_class.py b/mtkclient/Library/mtk_class.py
+index 4a9be79..fa5e47e 100644
+--- a/mtkclient/Library/mtk_class.py
++++ b/mtkclient/Library/mtk_class.py
+@@ -152,10 +152,11 @@ class Mtk(metaclass=LogBase):
+             interface = self.interface
+         if vid != -1 and pid != -1:
+             if interface == -1:
+-                for dev in default_ids:
+-                    if dev[0] == vid and dev[1] == pid:
+-                        interface = dev[2]
+-                        break
++                for dev_vid, dev_pids in default_ids.items():
++                    for dev_pid, dev_if in dev_pids.items():
++                        if dev_vid == vid and dev_pid == pid:
++                            interface = dev_if
++                            break
+             portconfig = [[vid, pid, interface]]
+         else:
+             portconfig = default_ids
+diff --git a/mtkclient/Library/mtk_preloader.py b/mtkclient/Library/mtk_preloader.py
+index 0618d5f..d38ff60 100644
+--- a/mtkclient/Library/mtk_preloader.py
++++ b/mtkclient/Library/mtk_preloader.py
+@@ -800,7 +800,9 @@ class Preloader(metaclass=LogBase):
+             if status < 0xFF:
+                 bytestowrite = len(data)
+                 pos = 0
+-                maxoutsize = self.mtk.port.cdc.EP_IN.wMaxPacketSize
++                # K8: SerialClass (--serialport) has no EP_IN; chunk by its read packet size instead
++                _cdc = self.mtk.port.cdc
++                maxoutsize = _cdc.EP_IN.wMaxPacketSize if hasattr(_cdc, "EP_IN") else _cdc.get_read_packetsize()
+                 while bytestowrite > 0:
+                     size = min(bytestowrite, maxoutsize)
+                     self.usbwrite(data[pos:pos + size])
