@@ -1,16 +1,19 @@
 # -*- coding: utf-8 -*-
-# 审计已推送的仓库里有没有密钥 / 个人数据（查工作区全部已跟踪文件 + 全部提交历史）
+# 审计仓库里有没有密钥 / 个人数据（查工作区全部已跟踪文件 + 全部提交历史）
+# 用法：python audit_leaks.py [仓库路径]   （默认查本仓库）
 import io, re, subprocess, sys, os
 sys.stdout.reconfigure(encoding='utf-8')
-r = r'C:\D\CAIE_tool\MyAIProduct2\ienglish-k8-trainer'
+K8 = r'C:\D\CAIE_tool\MyAIProduct2\ienglish-k8-trainer'
+r = sys.argv[1] if len(sys.argv) > 1 else K8
 os.chdir(r)
+print('审计仓库:', r)
 
 def git(*a):
     return subprocess.run(['git'] + list(a), capture_output=True).stdout.decode('utf-8', 'replace')
 
 # 1) 真实密钥（只取中间片段用于搜索，不打印）
-glm = io.open(r'secrets\glm_key.txt', encoding='utf-8').read().strip()
-ali = io.open(r'secrets\dashscope_key.txt', encoding='utf-8').read()
+glm = io.open(os.path.join(K8, r'secrets\glm_key.txt'), encoding='utf-8').read().strip()
+ali = io.open(os.path.join(K8, r'secrets\dashscope_key.txt'), encoding='utf-8').read()
 m = re.search(r'sk-[0-9a-zA-Z]{16,}', ali)
 ali = m.group(0) if m else ali.strip()
 frags = {'GLM': glm[len(glm)//2-6:len(glm)//2+6], 'DASHSCOPE': ali[len(ali)//2-6:len(ali)//2+6]}
