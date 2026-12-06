@@ -1053,7 +1053,7 @@ public class TrainerServer {
     private String assistantPrompt(boolean voice) {
         String base = FALLBACK_PROMPT;
         try { base = new String(readAssetOrOverride("web/assistant_prompt.txt"), StandardCharsets.UTF_8); } catch (Exception ignore) {}
-        if (voice) base += "\n\n【现在是语音对话模式】按上面「语音对话」那一条回答：口语化、150 字以内、不用标题/列表/表格/代码块、不画图，公式用口语说。";
+        if (voice) base += "\n\n【这次回答要朗读给学生听】按上面「朗读模式」那一条回答：口语化、150 字以内、不用标题/列表/表格/代码块、不画图，公式用口语说。";
         return base;
     }
 

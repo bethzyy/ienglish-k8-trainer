@@ -386,17 +386,17 @@ function renderSvg(code) {
 /* ========== 3. 存储 ========== */
 var KEY = 'ai_helper_v1', S = loadStore(), seq = 0, lastModel = '';
 function loadStore() {
-  var s = { cur: null, list: [], deep: false }, raw, j;
+  var s = { cur: null, list: [], deep: false, speak: false }, raw, j;   // speak：右上角「朗读」开关（回答要不要直接读出来），和麦克风无关
   try {
     raw = localStorage.getItem(KEY);
-    if (raw) { j = JSON.parse(raw); if (j) { s.cur = j.cur || null; s.list = j.list || []; s.deep = !!j.deep; } }
+    if (raw) { j = JSON.parse(raw); if (j) { s.cur = j.cur || null; s.list = j.list || []; s.deep = !!j.deep; s.speak = !!j.speak; } }
   } catch (e) {}
   if (!S_isList(s.list)) s.list = [];
   if (!s.cur || !S_isList(s.cur.msgs)) s.cur = newConv();
   return s;
 }
 function S_isList(a) { return !!a && typeof a === 'object' && typeof a.slice === 'function'; }
-function saveStore() { try { localStorage.setItem(KEY, JSON.stringify({ cur: S.cur, list: S.list.slice(0, 40), deep: S.deep })); } catch (e) {} }
+function saveStore() { try { localStorage.setItem(KEY, JSON.stringify({ cur: S.cur, list: S.list.slice(0, 40), deep: S.deep, speak: S.speak })); } catch (e) {} }
 function newConv() { return { id: String(Date.now()) + '-' + Math.floor(Math.random() * 1e6), title: '', at: Date.now(), msgs: [] }; }
 function stashCur() {   // 当前对话有内容就放进历史列表（按 id 去重）
   if (!S.cur || !S.cur.msgs.length) return;
@@ -405,7 +405,7 @@ function stashCur() {   // 当前对话有内容就放进历史列表（按 id �
   if (S.list.length > 40) S.list.length = 40;
 }
 
-/* ========== 4. 录音（语音对话用：自动检测说完）========== */
+/* ========== 4. 录音（麦克风语音输入用：自动检测说完）========== */
 var Mic = {
   ctx: null, stream: null, src: null, node: null, chunks: [], on: false, t0: 0, inRate: 48000, rms: 0,
   vad: null, timer: null, endSilence: 1100, autoEnd: false, needFresh: false, onTick: null, onEnd: null, token: 0,
@@ -526,7 +526,9 @@ function transcribe(blob, cb) {
 /* ========== 5. 朗读（语音合成）========== */
 var sp = { seq: 0, stop: null, msgId: 0 };
 function stopSpeak() {
-  sp.seq++; sp.msgId = 0;
+  sp.seq++;
+  var old = sp.msgId; sp.msgId = 0;
+  if (old) for (var i = 0; i < S.cur.msgs.length; i++) if (S.cur.msgs[i].id === old) { repaintMsg(S.cur.msgs[i]); break; }   // 那条消息上的「停止朗读」改回「朗读」
   if (sp.stop) { var f = sp.stop; sp.stop = null; f(); return true; }
   return false;
 }
@@ -543,8 +545,10 @@ function beep(freq, dur) {
   } catch (e) {}
 }
 function speak(text, onEnd, onStart) {
-  var plain = speakable(text), token = ++sp.seq;
-  stopSpeak(); token = sp.seq;
+  var plain = speakable(text);
+  sp.seq++;                                  // 只打断正在播的声音；不动 sp.msgId（speakMsg 刚设好"正在读这条"，按钮要显示「停止朗读」）
+  var token = sp.seq;
+  if (sp.stop) { var f0 = sp.stop; sp.stop = null; f0(); }
   if (!plain) { if (onEnd) onEnd(false); return; }
   var xhr = new XMLHttpRequest();
   xhr.open('POST', '/api/tts', true);
@@ -621,9 +625,18 @@ var CHIPS = ['怎么判断一个数能不能被 3 整除？为什么？', '画�
 function hint(msg) {
   var el = $('#hint');
   if (!el) return;
+  el.className = '';
   el.textContent = msg || '';
   if (hintTimer) { clearTimeout(hintTimer); hintTimer = null; }
   if (msg) hintTimer = setTimeout(function () { el.textContent = ''; }, 4000);
+}
+/* 输入区下面那行状态：cls='listen' 是蓝色（麦克风状态），一直留着不自动消失 */
+function status(msg, cls) {
+  var el = $('#hint');
+  if (!el) return;
+  if (hintTimer) { clearTimeout(hintTimer); hintTimer = null; }
+  el.className = cls || '';
+  el.textContent = msg || '';
 }
 function nearBottom() { return document.documentElement.scrollHeight - window.pageYOffset - window.innerHeight < 160; }
 function scrollBottom(force) { if (force || nearBottom()) window.scrollTo(0, document.documentElement.scrollHeight); }
@@ -654,7 +667,7 @@ function paint(a, force) {
 function repaintMsg(a) { var el = document.getElementById('m' + a.id); if (el && el.firstChild) el.firstChild.innerHTML = aiInner(a); }
 function updateTag() { var el = $('#modelTag'); if (el) el.textContent = lastModel ? '回答模型：' + lastModel : (S.deep ? '套餐模型 glm-5.4' : '免费模型，不花套餐额度'); }
 function welcomeHtml() {
-  var h = '<div class="welcome"><div class="logo">🤖</div><h2>我是 AI 学习助手</h2><p>数学、语文、英语、物理、化学……不懂就问。打字，或者点一下左边的麦克风说话都行。</p><div class="chips">';
+  var h = '<div class="welcome"><div class="logo">🤖</div><h2>我是 AI 学习助手</h2><p>数学、语文、英语、物理、化学……不懂就问。打字，或者点左边的麦克风说话（会转成文字）。想听回答，就点亮右上角的「朗读」。</p><div class="chips">';
   for (var i = 0; i < CHIPS.length; i++) h += '<button class="chip" onclick="ask(\'' + CHIPS[i] + '\')">' + esc(CHIPS[i]) + '</button>';
   return h + '</div></div>';
 }
@@ -680,10 +693,10 @@ function ask(text, opt) {
   scrollBottom(true);
   saveStore();
   setBusy(true);
-  if (vmode) vSet('thinking', '想一想…');
   var hist = [];
   for (var i = 0; i < S.cur.msgs.length - 1; i++) { var x = S.cur.msgs[i]; if (!x.error && x.content) hist.push({ role: x.role, content: x.content }); }   // 含本次提问（最后一条是助手占位）
-  stream({ messages: hist, deep: S.deep, voice: !!opt.voice }, a, opt.done || null);
+  // 右上角「朗读」开着：回答完直接读出来（模型会给口语化的短回答）；关着只用文字。跟问题是打字的还是麦克风说的没关系。
+  stream({ messages: hist, deep: S.deep, voice: !!S.speak }, a, opt.done || function (a) { if (S.speak && a.content) speakMsg(a.id); });
   return true;
 }
 
@@ -753,118 +766,91 @@ function speakMsg(id) {
   speak(a.content, function () { sp.msgId = 0; repaintMsg(a); });
 }
 
-/* ---------- 麦克风：点一下进入语音对话；再点一下回到打字 ---------- */
-function enterVoice() {
-  if (vmode) { exitVoice(); return; }
-  stopStream();
-  vmode = true;
-  stopSpeak();
-  hint('');
-  document.body.classList.add('vmode');
-  inp.blur();                                   // 收起软键盘，不然会挡住语音面板
-  document.body.classList.remove('typing');
-  $('#voice').classList.remove('hide');
-  $('#composer').classList.add('hide');
-  $('#btnVoice').textContent = '✕ 退出语音';
-  $('#vLast').textContent = '';
-  scrollBottom(true);
-  listen();
+/* ========== 7. 麦克风（只管输入）+「朗读」开关（只管输出），两者互不影响 ==========
+    麦克风：点一下开始听 → 说完自动停（或再点一下立刻停）→ 转成文字放进输入框，由学生点「发送」。
+            它只负责"把话变成字"：不会让回答朗读，也不会自己继续听、自己发问。
+    朗读：  右上角开关。开着 = 回答写完自动读出来（口语化的短回答）；关着 = 只用文字。
+            跟问题是打字的还是用麦克风说的没有任何关系；每条回答下面的「🔊 朗读」随时可以手动点。 */
+var micOn = false, micSeq = 0;
+
+function renderSpeakBtn() {
+  var b = $('#btnSpeak');
+  if (!b) return;
+  b.textContent = S.speak ? '🔊 朗读：开' : '🔊 朗读：关';
+  b.className = 'tb' + (S.speak ? ' on' : '');
+}
+function toggleSpeak() {
+  S.speak = !S.speak;
+  saveStore();
+  renderSpeakBtn();
+  if (!S.speak) stopSpeak();                 // 关掉时正在读的那条也停下
+  hint(S.speak ? '已打开：以后的回答会自动读出来' : '已关闭：回答只用文字');
 }
 
-/* ========== 7. 语音对话：只有点了「🎙 语音」才进来。点一下麦克风说一句 → 自动检测说完 → 回答并朗读 → 停下等下一次点。
-   朗读完不再自动继续听（屋里有点声音就会自己问自己、一直说个不停）；麦克风任何时候点一下都是退出，回到打字 ========== */
-var vmode = false, vstate = 'idle', vseq = 0, silentRuns = 0;
-function vSet(state, text) {
-  vstate = state;
-  $('#vMic').className = 'vbtn' + (state === 'listening' ? ' listen' : state === 'speaking' ? ' speak' : state === 'thinking' ? ' think' : '');
-  $('#vText').textContent = text;
-  $('#vLabel').textContent = state === 'listening' ? '说完自动发送 · 再点一下麦克风就退出语音'
-    : state === 'thinking' ? '想一想… · 点一下麦克风退出语音'
-    : state === 'speaking' ? '朗读回答… · 点一下麦克风退出语音'
-    : '点一下麦克风说一句；点「打字提问」回到打字';
-  if (state !== 'listening') $('#vSend').classList.add('hide');
+function setMicUi(on) {
+  var b = $('#btnHold');
+  if (b) b.className = 'mic' + (on ? ' on' : '');
+  if (inp) inp.placeholder = on ? '🎤 正在听，请讲…' : PH;
 }
-function vTap() {
-  if (vstate === 'listening' || vstate === 'thinking' || vstate === 'speaking') exitVoice();   // 点一下 = 退出语音对话（不发送）
-  else listen();
+
+/* 点一下麦克风：没在听就开始听；正在听就立刻结束并转文字 */
+function toggleMic() {
+  if (!micOn) startMic();
+  else if (Mic.on) Mic.finishAuto();
+  else cancelMic();                          // 麦克风还没准备好就又点了一下：取消这次
 }
-/* 「说完了，发送」：自动检测没停的时候手动结束并发送（只在已经听到声音时出现） */
-function vSendTap() {
-  if (vstate === 'listening' && Mic.vad && Mic.vad.heard) stopListen();
-}
-function listen() {
-  var my = ++vseq;
-  stopStream();
-  stopSpeak();
-  Mic.onEnd = null; Mic.onTick = null;
-  Mic.stop();                                   // 丢掉可能还在路上的上一次录音
-  $('#vu2f').style.width = '0%';
-  vSet('listening', '我在听，请讲…');
+function startMic() {
+  if (micOn) return;
+  stopSpeak();                               // 机器正在朗读时点麦克风 = 先停下朗读，不然麦克风听到的是机器自己的声音
+  var my = ++micSeq;
+  micOn = true;
+  setMicUi(true);
+  status('我在听，请讲…', 'listen');
   beep(880, 0.12);
   Mic.start({ auto: true }).then(function () {
-    if (my !== vseq || vstate !== 'listening' || !vmode) { Mic.stop(); return; }
-    Mic.onEnd = function () { stopListen(); };
+    if (my !== micSeq || !micOn) { Mic.stop(); return; }
+    Mic.onEnd = function () { endMic(my); };
     Mic.onTick = function (rms, sec) {
-      $('#vu2f').style.width = Math.min(100, Math.round(rms * 500)) + '%';
-      $('#vText').textContent = sec > 27 ? '还能说 ' + Math.round(30 - sec) + ' 秒' : (Mic.vad && Mic.vad.heard ? '我在听…' : '我在听，请讲…');
-      $('#vSend').classList.toggle('hide', !(Mic.vad && Mic.vad.heard));
+      if (my !== micSeq) return;
+      status(sec > 27 ? '还能说 ' + Math.round(30 - sec) + ' 秒' : (Mic.vad && Mic.vad.heard ? '我在听…' : '我在听，请讲…'), 'listen');
     };
   }, function (err) {
-    if (my !== vseq || vstate !== 'listening' || !vmode) return;
-    vSet('idle', err && err.noaudio ? '麦克风没准备好，点一下麦克风再试' : (err && err.message ? err.message : '麦克风没准备好，点一下再试'));
+    if (my !== micSeq) return;
+    micOn = false;
+    setMicUi(false);
+    status('');
+    hint(err && err.noaudio ? '麦克风没准备好，点一下麦克风再试' : (err && err.message ? err.message : '麦克风没准备好，点一下再试'));
   });
 }
-function relisten(msg) {
-  // 没听到声音/没听清：不打断对话，稍等一下继续听；连续几次都没声音才停下来等人点
-  if (!vmode) return;
-  if (silentRuns >= 3) { vSet('idle', '没听到声音，点一下麦克风再说'); return; }
-  silentRuns++;
-  vSet('listening', msg || '我在听，请讲…');
-  setTimeout(function () { if (vmode && vstate === 'listening') listen(); }, 700);
-}
-function stopListen() {
-  var my = vseq;
+/* 录音结束 → 转成文字放进输入框（原来有字就接在后面）。不发送、不朗读，都由学生自己决定 */
+function endMic(my) {
   Mic.onEnd = null; Mic.onTick = null;
-  $('#vu2f').style.width = '0%';
   Mic.stop().then(function (res) {
-    if (my !== vseq || vstate !== 'listening' || !vmode) return;
-    if (!res || res.silent) { relisten('我在听，请讲…'); return; }
-    if (res.dur < 0.5) { relisten('我在听，请讲…'); return; }
-    silentRuns = 0;
-    vSet('thinking', '听到你了，想一想…');
+    if (my !== micSeq) return;
+    micOn = false;
+    setMicUi(false);
+    if (!res || res.silent) { status(''); hint('没听到声音，点一下麦克风再说'); return; }
+    if (res.dur < 0.5) { status(''); hint('声音太短，没听清，再说一遍'); return; }
+    beep(660, 0.1);
+    status('听到了，正在转成文字…', 'listen');
     transcribe(res.blob, function (text) {
-      if (my !== vseq || vstate !== 'thinking' || !vmode) return;
-      if (!text) { relisten('没听清，我还在听，请再说一遍'); return; }
-      $('#vLast').textContent = '你问：' + text;
-      if (!ask(text, { voice: true, done: afterAnswer })) vSet('idle', '点一下麦克风再说');
+      if (my !== micSeq) return;
+      if (!text) { status(''); hint('没听清，再说一遍'); return; }
+      inp.value = (inp.value.replace(/\s+$/, '') + ' ' + text).replace(/^\s+/, '');
+      autosize();
+      hint('已转成文字：点「发送」提问，识别错了可以改');
     });
   });
 }
-function afterAnswer(a) {
-  if (!vmode || vstate === 'idle') return;      // 已经被打断了
-  if (!a.content) { vSet('idle', a.error ? '出了点问题：' + a.error + ' · 点一下麦克风再试' : '没收到回答，点一下麦克风再试'); return; }
-  vSet('speaking', '在回答 · 点一下可以打断');
-  beep(660, 0.1);
-  speak(a.content, function () {
-    if (!vmode || vstate !== 'speaking') return;
-    vSet('idle', '说完了 · 点一下麦克风接着说');   // 不自动继续听：想再说一句再点
-  });
-}
-function exitVoice() {
-  vmode = false;
-  document.body.classList.remove('vmode');
-  vseq++;
-  silentRuns = 0;
-  if (vstate === 'listening') { Mic.onEnd = null; Mic.stop(); }
-  stopStream();
-  stopSpeak();
-  vstate = 'idle';
-  $('#voice').classList.add('hide');
-  $('#vSend').classList.add('hide');
-  $('#composer').classList.remove('hide');
-  $('#btnVoice').textContent = '🎙 语音';
-  inp.placeholder = PH;
-  scrollBottom();
+/* 换对话 / 新对话时把没录完的这次丢掉 */
+function cancelMic() {
+  if (!micOn && !Mic.on) return;
+  micSeq++;
+  micOn = false;
+  Mic.onEnd = null; Mic.onTick = null;
+  Mic.stop();
+  setMicUi(false);
+  status('');
 }
 
 /* ========== 8. 历史对话 ========== */
@@ -883,7 +869,7 @@ function showHist() {
 function hideHist() { $('#hist').classList.add('hide'); }
 function loadConv(id) {
   stopStream();
-  if (vstate === 'listening') { Mic.onEnd = null; Mic.stop(); vstate = 'idle'; }
+  cancelMic();
   stopSpeak();
   stashCur();
   var c = null;
@@ -893,7 +879,6 @@ function loadConv(id) {
   hideHist();
   renderAll();
   saveStore();
-  if (vmode) { silentRuns = 0; vSet('idle', '点一下麦克风说一句'); }
 }
 function delConv(id, ev) {
   if (ev && ev.stopPropagation) ev.stopPropagation();
@@ -903,14 +888,13 @@ function delConv(id, ev) {
 }
 function newChat() {
   stopStream();
-  if (vstate === 'listening') { Mic.onEnd = null; Mic.stop(); }
+  cancelMic();
   stopSpeak();
   stashCur();
   S.cur = newConv();
   saveStore();
   hideHist();
   renderAll();
-  if (vmode) { $('#vLast').textContent = ''; silentRuns = 0; vSet('idle', '点一下麦克风说一句'); }
 }
 
 /* ========== 9. 初始化 ========== */
@@ -923,10 +907,8 @@ function init() {
   inp.addEventListener('input', autosize);
   inp.addEventListener('focus', function () { document.body.classList.add('typing'); setTimeout(function () { scrollBottom(true); }, 350); });
   inp.addEventListener('blur', function () { setTimeout(function () { var a = document.activeElement; if (!a || a.tagName !== 'TEXTAREA') document.body.classList.remove('typing'); }, 100); });
-  $('#btnHold').onclick = enterVoice;   // 点一下进入语音对话，再点一下回到打字
-  $('#vMic').onclick = vTap;
-  $('#vKeyboard').onclick = exitVoice;
-  $('#vSend').onclick = vSendTap;
+  $('#btnHold').onclick = toggleMic;   // 麦克风只管输入：点一下说话 → 转成文字放进输入框
+  renderSpeakBtn();                    // 右上角「朗读」开关只管输出：开着才把回答读出来
   thread.addEventListener('click', function (e) {
     var t = e.target;
     while (t && t !== thread && !(t.getAttribute && t.getAttribute('data-act'))) t = t.parentNode;
@@ -944,8 +926,8 @@ function init() {
   });
   renderAll();
 }
-window.__v = { Mic: Mic, st: function () { return { vm: vmode, vs: vstate, sr: silentRuns }; }, listen: listen, exit: exitVoice, tap: vTap };   // 调试用
-window.ask = ask; window.showHist = showHist; window.hideHist = hideHist; window.newChat = newChat; window.toggleVoice = enterVoice;
+window.__v = { Mic: Mic, st: function () { return { mic: micOn, speak: S.speak, reading: sp.msgId }; } };   // 调试用
+window.ask = ask; window.showHist = showHist; window.hideHist = hideHist; window.newChat = newChat; window.toggleSpeak = toggleSpeak; window.toggleMic = toggleMic;
 window.loadConv = loadConv; window.delConv = delConv;
 window.__chat = { md: md, compileFn: compileFn, plotSvg: plotSvg, cleanSvg: cleanSvg, speakable: speakable, latex: latex };
 if (typeof document !== 'undefined') { init(); }
