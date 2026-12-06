@@ -3,9 +3,9 @@
 把一台闲置的 **iEnglish K8 学习机**（MT6737M，Android 7.0，1 GB 内存，开机必须登录、没有浏览器、没有 ADB 的封闭机器）改造成一台**独立运行**的「中考英语听说训练机」+「AI 学习助手」。
 全部打成一个 125 MB 的 APK：内嵌 HTTP 服务、网页、题库、528 段音频、离线语音模型，开机直进，不依赖电脑。
 
-| 首页 · 中考专区 | 首页 · 高考专区 | AI 学习助手 | 语音对话 |
-|---|---|---|---|
-| <img src="docs/images/home.png" width="200"> | <img src="docs/images/home_gaokao.png" width="200"> | <img src="docs/images/assistant.png" width="200"> | <img src="docs/images/voice.png" width="200"> |
+| 首页 · 中考专区 | 首页 · 高考专区 | AI 学习助手 | 语音对话 | 查一查 · 学科 | 首页 · 查一查 / 百度地图 |
+|---|---|---|---|---|---|
+| <img src="docs/images/home.png" width="160"> | <img src="docs/images/home_gaokao.png" width="160"> | <img src="docs/images/assistant.png" width="160"> | <img src="docs/images/voice.png" width="160"> | <img src="docs/images/lookup.png" width="160"> | <img src="docs/images/home_lookup.png" width="160"> |
 
 ## 它能做什么
 
