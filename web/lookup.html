@@ -18,6 +18,13 @@ body { display: -webkit-box; display: -webkit-flex; display: flex; -webkit-box-o
 .qrow { display: -webkit-box; display: -webkit-flex; display: flex; }
 .qrow input { -webkit-box-flex: 1; -webkit-flex: 1; flex: 1; font-family: inherit; font-size: 22px; padding: 12px 16px; border: 2px solid #c7d2e8; border-radius: 14px; outline: none; background: #fff; color: #1d2433; }
 .qrow input:focus { border-color: #2f6fed; }
+.mic { width: 50px; height: 50px; border-radius: 50%; border: 0; background: #fff; font-size: 22px; box-shadow: 0 1px 4px rgba(20,40,80,.15); color: #1d2433; -webkit-flex: none; flex: none; margin-left: 8px; }
+.mic.on { background: #e5484d; color: #fff; -webkit-animation: mpulse 1s infinite alternate; animation: mpulse 1s infinite alternate; }   /* 正在听：红色 + 呼吸圈 */
+@-webkit-keyframes mpulse { from { box-shadow: 0 0 0 4px rgba(229,72,77,.2); } to { box-shadow: 0 0 0 12px rgba(229,72,77,.4); } }
+@keyframes mpulse { from { box-shadow: 0 0 0 4px rgba(229,72,77,.2); } to { box-shadow: 0 0 0 12px rgba(229,72,77,.4); } }
+#st { min-height: 22px; margin: 6px 0 0 2px; font-size: 16px; color: #e5484d; }   /* 麦克风状态：听的时候蓝色，出错才是红的 */
+#st.listen { color: #2f6fed; }
+#st.ok { color: #6b7280; }
 .btns { display: -webkit-box; display: -webkit-flex; display: flex; -webkit-flex-wrap: wrap; flex-wrap: wrap; margin-top: 12px; }
 .btns .btn { -webkit-box-flex: 1; -webkit-flex: 1 1 40%; flex: 1 1 40%; font-size: 21px; padding: 14px 0; border-radius: 14px; margin: 5px; min-height: 54px; }
 .b-dict { background: #2f6fed; }
@@ -43,8 +50,9 @@ body { display: -webkit-box; display: -webkit-flex; display: flex; -webkit-box-o
 <div class="lk">
   <div class="logo">🔍</div>
   <h2>查一查</h2>
-  <p class="lead">输入一个词或问题，再点按钮（直接按回车 = 查单词）</p>
-  <div class="qrow"><input id="q" type="text" placeholder="比如：stranger、画蛇添足、静夜思、光合作用、天安门" autocomplete="off"></div>
+  <p class="lead">打字，或者点 🎤 说一个词，再点下面的按钮（直接按回车 = 查单词）</p>
+  <div class="qrow"><input id="q" type="text" placeholder="比如：stranger、画蛇添足、静夜思、光合作用、天安门" autocomplete="off"><button id="mic" class="mic" title="点一下开始说话，说完自动结束；再点一下立刻结束" onclick="toggleMic()">🎤</button></div>
+  <div id="st"></div>
   <div class="btns">
     <button class="btn b-dict" onclick="go('dict')">📘 英语单词</button>
     <button class="btn b-hanyu" onclick="go('hanyu')">📖 语文 · 古诗文</button>
@@ -61,12 +69,51 @@ body { display: -webkit-box; display: -webkit-flex; display: flex; -webkit-box-o
     <button class="chip" onclick="go('know','光合作用')">光合作用</button>
     <button class="chip" onclick="go('map','天安门')">天安门</button>
   </div>
-  <div class="tip">英语单词用有道词典（音标、释义、例句，打开最快）；语文词语、古诗用百度汉语（拼音、释义、出处、译文）；学科知识走百度搜索和百科，数学·物理·化学·生物·地理·历史·道法都能查——像"压力"这种词先点一下学科，查得更准；地图用百度地图。<br>训练机只开放这几个，别的网站打不开。看完按返回键（◁）或点左边的「返回」回来；百度页面打开要等几秒，别急着连点。</div>
+  <div class="tip">英语单词用有道词典（音标、释义、例句，打开最快）；语文词语、古诗用百度汉语（拼音、释义、出处、译文）；学科知识走百度搜索和百科，数学·物理·化学·生物·地理·历史·道法都能查——像"压力"这种词先点一下学科，查得更准；地图用百度地图。点 🎤 说话也行：英语单词、中文词语都能认，说完自动变成文字，再点按钮去查。<br>训练机只开放这几个，别的网站打不开。看完按返回键（◁）或点左边的「返回」回来；百度页面打开要等几秒，别急着连点。</div>
 </div>
+<script src="/mic.js"></script>
 <script>
 var SUBJECTS = ['', '数学', '物理', '化学', '生物', '地理', '历史', '道法'];
 var EXAMPLES = ['', '如：一元二次方程求根公式', '如：浮力公式', '如：质量守恒定律', '如：光合作用', '如：季风气候成因', '如：商鞅变法', '如：公民的基本权利'];
 var subj = 0;
+/* ---------- 麦克风 = 语音输入（跟 AI 助手一样：只把话变成文字放进输入框，去不去查由学生点按钮决定） ---------- */
+var M = window.K8Mic, micOn = false, micSeq = 0, stTimer = null;
+function status(msg, cls) { var el = document.getElementById('st'); if (stTimer) { clearTimeout(stTimer); stTimer = null; } el.className = cls || ''; el.textContent = msg || ''; }
+function hint(msg, cls) { status(msg, cls || ''); stTimer = setTimeout(function () { status('', ''); }, 4000); }   // 提示：出错红色，"已转成文字"灰色，4 秒自动消失
+function setMicUi(on) { document.getElementById('mic').className = 'mic' + (on ? ' on' : ''); }
+function toggleMic() { if (!micOn) startMic(); else if (M.on) M.finishAuto(); else cancelMic(); }   // 点一下开始听；正在听就立刻结束
+function startMic() {
+  if (micOn) return;
+  var my = ++micSeq;
+  micOn = true; setMicUi(true); status('我在听，请讲…', 'listen'); M.beep(880, 0.12);
+  M.start({ auto: true }).then(function () {
+    if (my !== micSeq || !micOn) { M.stop(); return; }
+    M.onEnd = function () { endMic(my); };
+    M.onTick = function (rms, sec) { if (my === micSeq) status(sec > 27 ? '还能说 ' + Math.round(30 - sec) + ' 秒' : (M.vad && M.vad.heard ? '我在听…' : '我在听，请讲…'), 'listen'); };
+  }, function (err) {
+    if (my !== micSeq) return;
+    micOn = false; setMicUi(false); status('');
+    hint(err && err.noaudio ? '麦克风没准备好，点一下麦克风再试' : (err && err.message ? err.message : '麦克风没准备好，点一下再试'));
+  });
+}
+function endMic(my) {
+  M.onEnd = null; M.onTick = null;
+  M.stop().then(function (res) {
+    if (my !== micSeq) return;
+    micOn = false; setMicUi(false);
+    if (!res || res.silent) { status(''); hint('没听到声音，点一下麦克风再说'); return; }
+    if (res.dur < 0.5) { status(''); hint('声音太短，没听清，再说一遍'); return; }
+    M.beep(660, 0.1); status('听到了，正在转成文字…', 'listen');
+    M.transcribe(res.blob, function (text) {
+      if (my !== micSeq) return;
+      if (!text) { status(''); hint('没听清，再说一遍'); return; }
+      text = text.replace(/^[\s\u3000,，、.。?？!！;；:：]+/, '').replace(/[\s\u3000,，、.。?？!！;；:：]+$/, '');   // 识别结果带句号/问号，查词只要词本身
+      document.getElementById('q').value = text;                                                                // 查一查一次只查一个词：直接替换输入框
+      status(''); hint('已转成文字，点下面的按钮去查', 'ok');
+    });
+  });
+}
+function cancelMic() { micSeq++; micOn = false; M.onEnd = null; M.onTick = null; M.stop(); setMicUi(false); status(''); }
 function setSubj(i) {
   subj = i;
   for (var k = 0; k < SUBJECTS.length; k++) {

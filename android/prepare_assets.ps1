@@ -11,8 +11,8 @@ $repo = Split-Path $PSScriptRoot -Parent
 $assets = Join-Path $WorkDir 'app\assets'
 New-Item -ItemType Directory -Force -Path "$assets\web", "$assets\content", "$assets\audio", "$assets\vosk-model" | Out-Null
 
-# index/app/style = 训练机；chat.html/chat.js/assistant_prompt.txt = AI 学习助手；lookup.html = 查一查（百度汉语/百科）
-foreach ($f in 'index.html', 'app.js', 'style.css', 'chat.html', 'chat.js', 'assistant_prompt.txt', 'lookup.html') { Copy-Item (Join-Path $repo "web\$f") "$assets\web\" -Force }
+# index/app/style = 训练机；chat.html/chat.js/mic.js/assistant_prompt.txt = AI 学习助手（mic.js 麦克风语音输入，查一查也用）；lookup.html = 查一查（百度汉语/百科）
+foreach ($f in 'index.html', 'app.js', 'style.css', 'chat.html', 'chat.js', 'mic.js', 'assistant_prompt.txt', 'lookup.html') { Copy-Item (Join-Path $repo "web\$f") "$assets\web\" -Force }
 foreach ($f in 'items.json', 'papers.json') { Copy-Item (Join-Path $repo "content\$f") "$assets\content\" -Force }
 robocopy (Join-Path $repo 'content\audio') "$assets\audio" *.mp3 /MIR /NFL /NDL /NJH /NJS /NP | Out-Null
 
