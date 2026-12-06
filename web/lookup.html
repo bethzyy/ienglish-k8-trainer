@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>查一查</title>
+<link rel="stylesheet" href="/style.css">
+<style>
+/* 兼容 Android 7 的 WebView 56：只用 ES5 和老式 flex 写法 */
+html, body { height: 100%; }
+body { display: -webkit-box; display: -webkit-flex; display: flex; -webkit-box-orient: vertical; -webkit-flex-direction: column; flex-direction: column; min-height: 100%; background: #eef2f8; }
+#topbar #title { font-size: 20px; }
+#topbar .tb { background: rgba(255,255,255,.16); color: #fff; border: 0; border-radius: 8px; padding: 7px 10px; font-size: 17px; margin-right: 8px; white-space: nowrap; }
+.lk { -webkit-box-flex: 1; -webkit-flex: 1; flex: 1; width: 100%; max-width: 640px; margin: 0 auto; padding: 76px 16px 24px; -webkit-box-sizing: border-box; box-sizing: border-box; }
+.lk .logo { text-align: center; font-size: 60px; }
+.lk h2 { text-align: center; font-size: 26px; margin: 4px 0 4px; }
+.lk .lead { text-align: center; color: #6b7280; font-size: 17px; margin: 0 0 18px; }
+.qrow { display: -webkit-box; display: -webkit-flex; display: flex; }
+.qrow input { -webkit-box-flex: 1; -webkit-flex: 1; flex: 1; font-family: inherit; font-size: 22px; padding: 12px 16px; border: 2px solid #c7d2e8; border-radius: 14px; outline: none; background: #fff; color: #1d2433; }
+.qrow input:focus { border-color: #2f6fed; }
+.btns { display: -webkit-box; display: -webkit-flex; display: flex; -webkit-flex-wrap: wrap; flex-wrap: wrap; margin-top: 14px; }
+.btns .btn { -webkit-box-flex: 1; -webkit-flex: 1 1 40%; flex: 1 1 40%; font-size: 21px; padding: 15px 0; border-radius: 14px; margin: 5px; min-height: 56px; }
+.b-dict { background: #2f6fed; }
+.b-hanyu { background: #7c3aed; }
+.b-know { background: #e8590c; }
+.b-map { background: #16a34a; }
+.tip { color: #8a94a6; font-size: 15px; margin-top: 18px; line-height: 1.7; }
+.chips { margin-top: 14px; text-align: center; }
+.chip { display: inline-block; background: #fff; border: 2px solid #e5e9f2; border-radius: 20px; padding: 7px 14px; margin: 4px; font-size: 16px; color: #1d2433; }
+.chip:active { border-color: #2f6fed; }
+.chips .lbl { color: #8a94a6; font-size: 14px; }
+</style>
+</head>
+<body>
+<div id="topbar">
+  <button class="tb" onclick="location.href='/'">← 返回</button>
+  <div id="title">查一查</div>
+</div>
+<div class="lk">
+  <div class="logo">🔍</div>
+  <h2>查一查</h2>
+  <p class="lead">输入一个词或问题，再点按钮（直接按回车 = 查单词）</p>
+  <div class="qrow"><input id="q" type="text" placeholder="比如：stranger、画蛇添足、光合作用、天安门" autocomplete="off"></div>
+  <div class="btns">
+    <button class="btn b-dict" onclick="go('dict')">📘 英语单词</button>
+    <button class="btn b-hanyu" onclick="go('hanyu')">📖 语文词语</button>
+    <button class="btn b-know" onclick="go('know')">🔬 学科知识</button>
+    <button class="btn b-map" onclick="go('map')">📍 地图查地点</button>
+  </div>
+  <div class="chips"><span class="lbl">试试：</span>
+    <button class="chip" onclick="go('dict','stranger')">stranger</button>
+    <button class="chip" onclick="go('hanyu','画蛇添足')">画蛇添足</button>
+    <button class="chip" onclick="go('know','光合作用')">光合作用</button>
+    <button class="chip" onclick="go('map','天安门')">天安门</button>
+  </div>
+  <div class="tip">英语单词看百度搜索最上面的词典卡（音标、释义、例句、中考考频）；语文词语用百度汉语（拼音、释义、出处）；学科知识走百度搜索和百科；地图用百度地图。<br>训练机只开放这几个，别的网站打不开。看完按返回键（◁）回到这里。</div>
+</div>
+<script>
+function go(kind, preset) {
+  var inp = document.getElementById('q');
+  if (preset) inp.value = preset;
+  var q = inp.value.replace(/^\s+|\s+$/g, '');
+  if (!q) { inp.focus(); return; }
+  var u;
+  if (kind === 'hanyu') u = 'https://dict.baidu.com/s?wd=' + encodeURIComponent(q);                       // 百度汉语
+  else if (kind === 'map') u = 'https://api.map.baidu.com/geocoder?output=html&address=' + encodeURIComponent(q);  // 百度地图
+  else u = 'https://www.baidu.com/s?ie=utf-8&wd=' + encodeURIComponent(q);                               // 百度搜索（英语单词 / 学科知识）
+  location.href = u;
+}
+document.getElementById('q').onkeydown = function (e) {
+  if (e.keyCode === 13) { e.preventDefault(); go('dict'); }
+};
+document.getElementById('q').focus();
+</script>
+</body>
+</html>

@@ -74,7 +74,17 @@ public class MainActivity extends Activity {
             }
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, String url) {
-                return false;        // 全部在本窗口打开
+                if (url == null) return false;
+                String u = url.toLowerCase();
+                if (!u.startsWith("http://") && !u.startsWith("https://")) return true;   // 唤起百度App 之类的链接：吞掉
+                if (urlAllowed(url)) return false;        // 本机页面 + 查一查放行的站点：在本窗口打开
+                blockExternal(view, false);
+                return true;
+            }
+            @Override
+            public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
+                // 百度站内的跳转链接（…/link?url=…）会 302 到别的网站，要到这一步才看得到真正要去的地方
+                if (!urlAllowed(url)) blockExternal(view, true);
             }
             @Override
             public void onReceivedError(WebView view, WebResourceRequest req, WebResourceError err) {
@@ -219,10 +229,48 @@ public class MainActivity extends Activity {
         return DEFAULT_URL;
     }
 
+    /** 「查一查」「百度地图」放行的百度站点：搜索、百科、知道、经验、汉语、地图。贴吧、百家号、视频、图片等不开。 */
+    static final String[] LOOKUP_HOSTS = {
+        "www.baidu.com", "m.baidu.com",            // 百度搜索（结果里的 /link?url= 跳转也在这）
+        "baike.baidu.com", "wapbaike.baidu.com",    // 百科
+        "zhidao.baidu.com", "jingyan.baidu.com",    // 知道、经验
+        "hanyu.baidu.com", "dict.baidu.com",        // 百度汉语
+        "map.baidu.com", "api.map.baidu.com", "maps.baidu.com",   // 百度地图
+    };
+
+    /** 只开上面的百度站点；本机页面永远放行。给孩子用的训练机，别的网站一律拦下。 */
+    static boolean urlAllowed(String url) {
+        if (url == null) return true;
+        String u = url.toLowerCase();
+        if (u.startsWith("http://127.0.0.1:") || u.startsWith("about:") || u.startsWith("data:")) return true;
+        if (!u.startsWith("http://") && !u.startsWith("https://")) return true;
+        String host;
+        String path;
+        try { java.net.URI uri = new java.net.URI(url); host = uri.getHost(); path = uri.getPath(); } catch (Exception e) { return false; }
+        if (host == null) return false;
+        host = host.toLowerCase();
+        if (path == null) path = "";
+        if (host.equals("map.baidu.com") && path.startsWith("/zt/client")) return false;   // 百度地图"免费安装 App"的下载页
+        for (String h : LOOKUP_HOSTS) if (h.equals(host)) return true;
+        return false;
+    }
+
+    /** 拦下不在开放范围的网站：退回上一页并提示；没地方退就回首页 */
+    private void blockExternal(final WebView view, final boolean goBack) {
+        runOnUiThread(new Runnable() { @Override public void run() {
+            try { view.stopLoading(); } catch (Exception ignored) {}
+            if (goBack) {
+                if (view.canGoBack()) view.goBack(); else view.loadUrl(homeUrl);
+            }
+            android.widget.Toast.makeText(MainActivity.this, "训练机只开放查一查和百度地图，这个网页打不开", android.widget.Toast.LENGTH_SHORT).show();
+        }});
+    }
+
     private void showOffline() {
         final String html = "<html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
             + "<body style='font-family:sans-serif;text-align:center;padding-top:30%;color:#333;background:#F2F4F8'>"
-            + "<h2>训练机服务没启动</h2><p>点下面的按钮重试；还不行就重启学习机。</p>"
+            + "<h2>页面没打开</h2><p>可能是网络不好，或者训练机服务没启动。</p>"
+            + "<p>点下面的按钮重试；还不行就重启学习机。</p>"
             + "<button onclick='K8.goHome()' style='font-size:22px;padding:14px 36px;border:0;border-radius:10px;background:#2D6CDF;color:#fff'>重试</button>"
             + "</body></html>";
         runOnUiThread(new Runnable() { @Override public void run() { web.loadDataWithBaseURL(null, html, "text/html", "utf-8", null); } });

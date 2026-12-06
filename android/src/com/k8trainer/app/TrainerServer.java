@@ -976,6 +976,7 @@ public class TrainerServer {
                 if (p.equals("/style.css")) return sendAsset(out, "web/style.css", "text/css; charset=utf-8", false, r, keep);
                 if (p.equals("/chat.html")) return sendAsset(out, "web/chat.html", "text/html; charset=utf-8", false, r, keep);
                 if (p.equals("/chat.js")) return sendAsset(out, "web/chat.js", "application/javascript; charset=utf-8", false, r, keep);
+                if (p.equals("/lookup.html")) return sendAsset(out, "web/lookup.html", "text/html; charset=utf-8", false, r, keep);   // 查一查
                 if (p.startsWith("/audio/")) {
                     String name = p.substring(7);
                     if (!name.matches("[A-Za-z0-9_.-]+")) return writeJson(out, 404, err(new Exception("bad name")), keep);

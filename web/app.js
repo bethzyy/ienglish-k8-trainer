@@ -310,6 +310,8 @@ Views.home = function () {
       '<div class="tile" onclick="show(\'wrong\')"><div class="ico">❌</div><div class="name">错题本</div><div class="sub">' + s.wrong_open + ' 道</div></div>' +
       '<div class="tile" onclick="show(\'report\')"><div class="ico">📊</div><div class="name">学习报告</div><div class="sub">趋势与弱项</div></div>' +
       '<div class="tile wide" onclick="location.href=\'/chat.html\'"><div class="ico">🤖</div><div class="name">AI 学习助手</div><div class="sub">打字或说话提问 · 各科都能问 · 能画图</div></div>' +
+      '<div class="tile" onclick="location.href=\'/lookup.html\'"><div class="ico">🔍</div><div class="name">查一查</div><div class="sub">英语单词 · 语文词语 · 学科知识</div></div>' +
+      '<div class="tile" onclick="location.href=\'https://map.baidu.com/\'"><div class="ico">📍</div><div class="name">百度地图</div><div class="sub">查地点 · 看路线</div></div>' +
       '</div></div>';
     view.innerHTML =
       '<div class="card"><div class="metrics">📅 ' + esc(today()) + ' · 今天练了 <b>' + t.count + '</b> 次 · 连续 <b>' + s.streak + '</b> 天 · 错题本 <b>' + s.wrong_open + '</b> 道</div></div>' +

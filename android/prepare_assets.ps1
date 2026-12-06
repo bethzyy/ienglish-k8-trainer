@@ -11,16 +11,16 @@ $repo = Split-Path $PSScriptRoot -Parent
 $assets = Join-Path $WorkDir 'app\assets'
 New-Item -ItemType Directory -Force -Path "$assets\web", "$assets\content", "$assets\audio", "$assets\vosk-model" | Out-Null
 
-# index/app/style = 训练机；chat.html/chat.js/assistant_prompt.txt = AI 学习助手
-foreach ($f in 'index.html', 'app.js', 'style.css', 'chat.html', 'chat.js', 'assistant_prompt.txt') { Copy-Item (Join-Path $repo "web\$f") "$assets\web\" -Force }
+# index/app/style = 训练机；chat.html/chat.js/assistant_prompt.txt = AI 学习助手；lookup.html = 查一查（百度汉语/百科）
+foreach ($f in 'index.html', 'app.js', 'style.css', 'chat.html', 'chat.js', 'assistant_prompt.txt', 'lookup.html') { Copy-Item (Join-Path $repo "web\$f") "$assets\web\" -Force }
 foreach ($f in 'items.json', 'papers.json') { Copy-Item (Join-Path $repo "content\$f") "$assets\content\" -Force }
 robocopy (Join-Path $repo 'content\audio') "$assets\audio" *.mp3 /MIR /NFL /NDL /NJH /NJS /NP | Out-Null
 
 $mdl = Join-Path $WorkDir 'vosk\vosk-model-small-en-us-0.15'
 if (-not (Test-Path "$mdl\am\final.mdl")) {
-    # 有的解压方式会多套一层同名目录
-    $inner = Get-ChildItem $mdl -Directory -ErrorAction SilentlyContinue | Where-Object { Test-Path "$($_.FullName)\am\final.mdl" } | Select-Object -First 1
-    if ($inner) { $mdl = $inner.FullName }
+    # 有的解压方式会多套一两层同名目录：找到 am\final.mdl 所在的那一层
+    $found = Get-ChildItem $mdl -Recurse -Filter final.mdl -ErrorAction SilentlyContinue | Where-Object { $_.Directory.Name -eq 'am' } | Select-Object -First 1
+    if ($found) { $mdl = $found.Directory.Parent.FullName }
 }
 if (-not (Test-Path "$mdl\am\final.mdl")) { throw "没有 Vosk 模型：先跑 tools\fetch_toolchain.ps1" }
 robocopy $mdl "$assets\vosk-model" /MIR /NFL /NDL /NJH /NJS /NP | Out-Null
