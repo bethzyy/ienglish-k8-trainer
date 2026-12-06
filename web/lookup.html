@@ -61,7 +61,7 @@ body { display: -webkit-box; display: -webkit-flex; display: flex; -webkit-box-o
     <button class="chip" onclick="go('know','光合作用')">光合作用</button>
     <button class="chip" onclick="go('map','天安门')">天安门</button>
   </div>
-  <div class="tip">英语单词看百度搜索最上面的词典卡（音标、释义、例句、中考考频）；语文词语、古诗用百度汉语（拼音、释义、出处、译文）；学科知识走百度搜索和百科，数学·物理·化学·生物·地理·历史·道法都能查——像"压力"这种词先点一下学科，查得更准；地图用百度地图。<br>训练机只开放这几个，别的网站打不开。看完按返回键（◁）回到这里。</div>
+  <div class="tip">英语单词用有道词典（音标、释义、例句，打开最快）；语文词语、古诗用百度汉语（拼音、释义、出处、译文）；学科知识走百度搜索和百科，数学·物理·化学·生物·地理·历史·道法都能查——像"压力"这种词先点一下学科，查得更准；地图用百度地图。<br>训练机只开放这几个，别的网站打不开。看完按返回键（◁）或点左边的「返回」回来；百度页面打开要等几秒，别急着连点。</div>
 </div>
 <script>
 var SUBJECTS = ['', '数学', '物理', '化学', '生物', '地理', '历史', '道法'];
@@ -81,10 +81,11 @@ function go(kind, preset) {
   var q = inp.value.replace(/^\s+|\s+$/g, '');
   if (!q) { inp.focus(); return; }
   var u;
-  if (kind === 'hanyu') u = 'https://dict.baidu.com/s?wd=' + encodeURIComponent(q);                       // 百度汉语
+  if (kind === 'dict') u = 'https://m.youdao.com/dict?lang=en&q=' + encodeURIComponent(q);                // 有道词典：30KB 的轻页面，音标/释义/例句都有；百度搜索页 2.5MB、还带购物广告
+  else if (kind === 'hanyu') u = 'https://dict.baidu.com/s?wd=' + encodeURIComponent(q);                       // 百度汉语
   else if (kind === 'map') u = 'https://api.map.baidu.com/geocoder?output=html&address=' + encodeURIComponent(q);  // 百度地图
   else if (kind === 'know' && subj && q.indexOf(SUBJECTS[subj]) < 0) u = 'https://www.baidu.com/s?ie=utf-8&wd=' + encodeURIComponent(q + ' ' + SUBJECTS[subj]);  // 带上学科，"压力"才查到物理
-  else u = 'https://www.baidu.com/s?ie=utf-8&wd=' + encodeURIComponent(q);                               // 百度搜索（英语单词 / 学科知识）
+  else u = 'https://www.baidu.com/s?ie=utf-8&wd=' + encodeURIComponent(q);                               // 百度搜索（学科知识；输入英语单词也会出词典卡）
   location.href = u;
 }
 document.getElementById('q').onkeydown = function (e) {

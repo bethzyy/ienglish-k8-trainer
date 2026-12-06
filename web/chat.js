@@ -765,27 +765,32 @@ function enterVoice() {
   document.body.classList.remove('typing');
   $('#voice').classList.remove('hide');
   $('#composer').classList.add('hide');
-  $('#btnVoice').textContent = '⌨ 打字';
+  $('#btnVoice').textContent = '✕ 退出语音';
   $('#vLast').textContent = '';
   scrollBottom(true);
   listen();
 }
 
-/* ========== 7. 语音对话：说一句 → 自动检测说完 → 自动回答并朗读 → 自动继续听；点一下麦克风回到打字 ========== */
+/* ========== 7. 语音对话：只有点了「🎙 语音」才进来。点一下麦克风说一句 → 自动检测说完 → 回答并朗读 → 停下等下一次点。
+   朗读完不再自动继续听（屋里有点声音就会自己问自己、一直说个不停）；麦克风任何时候点一下都是退出，回到打字 ========== */
 var vmode = false, vstate = 'idle', vseq = 0, silentRuns = 0;
 function vSet(state, text) {
   vstate = state;
   $('#vMic').className = 'vbtn' + (state === 'listening' ? ' listen' : state === 'speaking' ? ' speak' : state === 'thinking' ? ' think' : '');
   $('#vText').textContent = text;
-  $('#vLabel').textContent = state === 'listening' ? '说完会自动发送 · 点一下麦克风回到打字'
-    : state === 'thinking' ? '想一想… · 点一下麦克风可以停下'
-    : state === 'speaking' ? '朗读回答… · 点一下麦克风可以停下'
-    : '点一下麦克风开始说话';
+  $('#vLabel').textContent = state === 'listening' ? '说完自动发送 · 再点一下麦克风就退出语音'
+    : state === 'thinking' ? '想一想… · 点一下麦克风退出语音'
+    : state === 'speaking' ? '朗读回答… · 点一下麦克风退出语音'
+    : '点一下麦克风说一句；点「打字提问」回到打字';
+  if (state !== 'listening') $('#vSend').classList.add('hide');
 }
 function vTap() {
-  if (vstate === 'listening') { if (Mic.on && Mic.vad && Mic.vad.heard) stopListen(); else exitVoice(); }
-  else if (vstate === 'thinking' || vstate === 'speaking') exitVoice();
+  if (vstate === 'listening' || vstate === 'thinking' || vstate === 'speaking') exitVoice();   // 点一下 = 退出语音对话（不发送）
   else listen();
+}
+/* 「说完了，发送」：自动检测没停的时候手动结束并发送（只在已经听到声音时出现） */
+function vSendTap() {
+  if (vstate === 'listening' && Mic.vad && Mic.vad.heard) stopListen();
 }
 function listen() {
   var my = ++vseq;
@@ -802,6 +807,7 @@ function listen() {
     Mic.onTick = function (rms, sec) {
       $('#vu2f').style.width = Math.min(100, Math.round(rms * 500)) + '%';
       $('#vText').textContent = sec > 27 ? '还能说 ' + Math.round(30 - sec) + ' 秒' : (Mic.vad && Mic.vad.heard ? '我在听…' : '我在听，请讲…');
+      $('#vSend').classList.toggle('hide', !(Mic.vad && Mic.vad.heard));
     };
   }, function (err) {
     if (my !== vseq || vstate !== 'listening' || !vmode) return;
@@ -841,7 +847,7 @@ function afterAnswer(a) {
   beep(660, 0.1);
   speak(a.content, function () {
     if (!vmode || vstate !== 'speaking') return;
-    listen();    // 朗读完自动继续听
+    vSet('idle', '说完了 · 点一下麦克风接着说');   // 不自动继续听：想再说一句再点
   });
 }
 function exitVoice() {
@@ -854,6 +860,7 @@ function exitVoice() {
   stopSpeak();
   vstate = 'idle';
   $('#voice').classList.add('hide');
+  $('#vSend').classList.add('hide');
   $('#composer').classList.remove('hide');
   $('#btnVoice').textContent = '🎙 语音';
   inp.placeholder = PH;
@@ -886,7 +893,7 @@ function loadConv(id) {
   hideHist();
   renderAll();
   saveStore();
-  if (vmode) { silentRuns = 0; listen(); }
+  if (vmode) { silentRuns = 0; vSet('idle', '点一下麦克风说一句'); }
 }
 function delConv(id, ev) {
   if (ev && ev.stopPropagation) ev.stopPropagation();
@@ -903,7 +910,7 @@ function newChat() {
   saveStore();
   hideHist();
   renderAll();
-  if (vmode) { $('#vLast').textContent = ''; silentRuns = 0; listen(); }
+  if (vmode) { $('#vLast').textContent = ''; silentRuns = 0; vSet('idle', '点一下麦克风说一句'); }
 }
 
 /* ========== 9. 初始化 ========== */
@@ -919,6 +926,7 @@ function init() {
   $('#btnHold').onclick = enterVoice;   // 点一下进入语音对话，再点一下回到打字
   $('#vMic').onclick = vTap;
   $('#vKeyboard').onclick = exitVoice;
+  $('#vSend').onclick = vSendTap;
   thread.addEventListener('click', function (e) {
     var t = e.target;
     while (t && t !== thread && !(t.getAttribute && t.getAttribute('data-act'))) t = t.parentNode;
